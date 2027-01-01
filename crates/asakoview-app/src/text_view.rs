@@ -211,6 +211,7 @@ impl Numbered {
 }
 #[derive(Clone)]
 pub struct Format {
+    accessible: Option<a11y::Frame>,
     numbered: Numbered,
     viewport: Bounds<Pixels>,
     still: bool,
@@ -482,6 +483,7 @@ impl Painter<'_> {
         } else {
             px(0.)
         };
+        let accessible = self.fmt.accessible.clone();
         div()
             .flex_none()
             .w(px(width))
@@ -489,17 +491,26 @@ impl Painter<'_> {
             .overflow_hidden()
             .child(
                 gpui::canvas(
-                    |_, _, _| (),
-                    move |b, _, w, cx| {
+                    move |b, w, cx| {
                         let origin = b.origin + point(adjustment - px(x), px(0.));
                         let hit = Hit {
                             cell: None,
                             origin,
                             height: h,
-                            line: line.clone(),
+                            line,
                             start,
                             spans,
                         };
+                        // 父节点在 prepaint 返回后立即封树。把同一个 Hit 交给 paint，
+                        // 不读上一帧的 geometry，也不复制富文本映射。
+                        if let Some(frame) = accessible {
+                            frame.flow(&hit, w, cx);
+                        }
+                        hit
+                    },
+                    move |b, hit, w, cx| {
+                        let origin = hit.origin;
+                        let line = &hit.line;
                         if current && let Some(c) = hit.caret(head) {
                             w.paint_quad(
                                 gpui::fill(
@@ -1519,6 +1530,7 @@ impl WorkspaceWindow {
                 let i = s.current();
                 s.clear_demand();
                 s.source.active = true;
+                s.source.destination = Some(i);
                 s.source.flow.reset(s.meta.pages.len(), i);
                 if self.drawer != tree::DRAWER {
                     self.drawer = 0;
@@ -1733,6 +1745,7 @@ impl WorkspaceWindow {
                     Prev => page.saturating_sub(1),
                     Next => (page + 1).min(last),
                     Arrow { positive, .. } => {
+                        s.source.destination = None;
                         s.source
                             .flow
                             .list
@@ -1742,6 +1755,7 @@ impl WorkspaceWindow {
                     }
                     _ => unreachable!(),
                 };
+                s.source.destination = Some(go);
                 s.source.flow.scroll(go);
                 s.jump(go);
                 state(cx).remember(id);
@@ -2205,7 +2219,9 @@ impl WorkspaceWindow {
             width
         };
         let list = &tab(cx, id).flow().unwrap().list;
+        let accessible = a11y::Frame::new(self, id, w, cx);
         let mut fmt = Format {
+            accessible: accessible.clone(),
             numbered,
             viewport: list.viewport_bounds(),
             still: c.reduce_motion || cx.reduce_motion(),
@@ -2755,6 +2771,7 @@ impl WorkspaceWindow {
                 .absolute()
                 .inset_0(),
             );
+        let viewport = a11y::container(viewport, id, accessible, cx);
         let format_h = self.format_inset(id, w, cx);
         // 外层 page 是本栏，视口才是正文。先放预算内的格式行，避免二次扣高。
         page = page.children(self.format_bar(id, width, format_h, cx));

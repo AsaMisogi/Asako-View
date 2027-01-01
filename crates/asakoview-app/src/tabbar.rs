@@ -144,6 +144,9 @@ impl WorkspaceWindow {
     /// 捕获丢失不等于在最后一个坐标松开：不补笔、不打开链接、不拆窗、
     /// 不甩出惯性。保留已形成的选择与已落下的笔迹；新拖动默认属于左键。
     pub fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
+        if self.drag.is_some() {
+            self.paper_links.cancel();
+        }
         if matches!(self.drag, Some(Drag::Picture(_))) {
             self.canvas_clicks = Default::default();
         }
@@ -207,6 +210,9 @@ impl WorkspaceWindow {
                 | Drag::Grid(_)
                 | Drag::Pdf(_)
                 | Drag::Field(_)
+                | Drag::SideScroll(..)
+                | Drag::ThumbZoom(..)
+                | Drag::ThumbPage(_)
                 | Drag::FindScroll(..)
                 | Drag::Scroll(_)
                 | Drag::Picture(_)
@@ -366,9 +372,13 @@ impl WorkspaceWindow {
                     w.set_window_cursor_style(CursorStyle::ClosedHand);
                 }
                 let gesture = entity.clone();
-                w.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| {
+                w.on_mouse_event(move |e: &gpui::ScrollEvent, phase, _, cx| {
                     if phase.capture() {
-                        let _ = gesture.update(cx, |v, _| v.cancel_reading_click());
+                        let _ = gesture.update(cx, |v, cx| {
+                            v.cancel_reading_click();
+                            v.paper_links.cancel();
+                            v.thumb_wheel(e, cx);
+                        });
                     }
                 });
                 let brake = entity.clone();
@@ -380,6 +390,7 @@ impl WorkspaceWindow {
                                 this.cancel_interaction(cx);
                             }
                             this.canvas_clicks.capture();
+                            this.paper_links.cancel();
                             this.brake_flow(cx);
                         });
                     }
@@ -391,6 +402,7 @@ impl WorkspaceWindow {
                     }
                     let _ = view.update(cx, |this, cx| {
                         this.reading_move(e);
+                        this.paper_links.travel(e.position);
                         if e.pressed_button.is_none() {
                             this.cancel_interaction(cx);
                             this.fullscreen_pointer(Some(e.position.y), cx);
@@ -415,6 +427,11 @@ impl WorkspaceWindow {
                                 if let Some(split) = &mut this.split {
                                     split.resize_at(index, e.position);
                                 }
+                            }
+                            Drag::SideScroll(..) | Drag::ThumbZoom(..) | Drag::ThumbPage(_) => {
+                                this.side_motion(drag, p, false, w, cx);
+                                cx.stop_propagation();
+                                return;
                             }
                             Drag::Pdf(g) => this.drag_pdf(g, p, cx),
                             Drag::Field(anchor) => this.drag_field(anchor, p, w),
@@ -494,6 +511,14 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
+                        if matches!(
+                            drag,
+                            Drag::SideScroll(..) | Drag::ThumbZoom(..) | Drag::ThumbPage(_)
+                        ) {
+                            this.side_motion(drag, e.position, true, w, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         if let Drag::TreeWidth(g) = drag {
                             this.resize_tree(g, e.position.x, true, cx);
                             cx.stop_propagation();
@@ -573,6 +598,10 @@ impl WorkspaceWindow {
                             }
                             s.release(now);
                             state(cx).remember(id);
+                        }
+                        // 先结算原有手势，再检查按下、抬起是否仍在同一链接且没有拖选。
+                        if matches!(drag, Drag::Select(_) | Drag::Pan(_)) {
+                            this.release_link(e, cx);
                         }
                         if let Drag::Tab(d) = drag {
                             this.drop_tab(d, e.position, w, cx);

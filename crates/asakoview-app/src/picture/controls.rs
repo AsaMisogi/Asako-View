@@ -780,14 +780,14 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
-        if !compact {
-            right = right.child(button(
-                "collapse",
-                tr("收起底栏"),
-                Cmd::DismissHud,
-                false,
-                cx,
-            ));
+        if !compact && prefs(cx).show_hud_collapse_button {
+            right = right.child(
+                button("collapse", tr("收起底栏"), Cmd::DismissHud, false, cx).map(|b| {
+                    #[cfg(all(test, windows))]
+                    let b = book_position::probe(b, book_position::Probe::PictureFold);
+                    b
+                }),
+            );
         }
         let bar = row()
             .w_full()

@@ -630,6 +630,16 @@ impl WorkspaceWindow {
             }
             _ => e.command(a),
         };
+        // 手动点侧栏开关或选择具体面板才修改默认值；手势修改 collapsed 只为当前操作让路。
+        if result.is_ok() && matches!(a, Action::Collapse | Action::Page(_)) {
+            let e = &pic(cx, id).editor;
+            let key = if e.is_batch() {
+                "pictures.batch_sidebar_folded"
+            } else {
+                "pictures.editor_sidebar_folded"
+            };
+            self.remember_panel(key, e.collapsed, cx);
+        }
         if matches!(a, Action::Tool(Tool::Text)) {
             cx.background_spawn(async {
                 engine::typography::font_database();

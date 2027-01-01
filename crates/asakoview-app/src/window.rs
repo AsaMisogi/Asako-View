@@ -46,6 +46,8 @@ pub enum Preference {
     RotationZoom,
     FileZoom,
     FullscreenHover,
+    ToolbarCollapseButton,
+    HudCollapseButton,
     FitMargin,
     HoverThumbnail,
     RememberZoom,
@@ -135,6 +137,16 @@ impl Preference {
                 name,
                 "pictures.hover_thumbnail",
                 !c.pictures.hover_thumbnail,
+            )?,
+            Self::ToolbarCollapseButton => a.config.set_leaf(
+                name,
+                "show_toolbar_collapse_button",
+                !c.show_toolbar_collapse_button,
+            )?,
+            Self::HudCollapseButton => a.config.set_leaf(
+                name,
+                "show_hud_collapse_button",
+                !c.show_hud_collapse_button,
             )?,
             Self::FullscreenHover => a.config.set_leaf(
                 name,
@@ -605,6 +617,9 @@ pub enum Drag {
     Pdf(pdf_edit::Grab),
     Field(usize),
     FindScroll(TabId, f32),
+    SideScroll(TabId, usize, f32),
+    ThumbZoom(TabId, Bounds<Pixels>),
+    ThumbPage(sidebar::PageGrab),
     Picture(picture::Grab),
     Text(TabId, Point<Pixels>, bool),
     FlowPan(TabId, Point<Pixels>),
@@ -798,6 +813,7 @@ pub struct WorkspaceWindow {
     pub space_tap: Option<TabId>,
     pub modal: Modal,
     pub(crate) output: crate::export::State,
+    pub(crate) header_draft: Option<pdf_edit::HeaderDraft>,
     pub pdf_menu_x: Option<f32>,
     pub note_owner: Option<(TabId, DocumentId)>,
     pub field: Field,
@@ -812,8 +828,10 @@ pub struct WorkspaceWindow {
     pub margin_dirty: bool,
     pub margin_refresh: bool,
     pub(crate) canvas_clicks: picture::CanvasClicks,
+    pub(crate) paper_links: canvas::links::Pointer,
     pub pan_samples: motion::PanSamples,
     pub list: UniformListScrollHandle,
+    pub thumb_zoom: f32,
     pub list_page: Option<(TabId, usize, usize)>,
     pub loading: usize,
     pub pending: HashMap<PathBuf, usize>,
@@ -1299,6 +1317,7 @@ fn build_view(
                     p.editor.lose_pointer(w);
                 }
                 this.canvas_clicks = Default::default();
+                this.paper_links = Default::default();
                 this.end_typing(cx);
                 this.cancel_interaction(cx);
                 this.finish_block(cx);
@@ -1347,7 +1366,7 @@ fn build_view(
         if active.is_some_and(|id| tab(cx, id).is_surface()) {
             nav.home = true;
         }
-        WorkspaceWindow {
+        let mut view = WorkspaceWindow {
             settings_only,
             window_placement: Default::default(),
             fullscreen: Default::default(),
@@ -1411,6 +1430,7 @@ fn build_view(
             modal: Modal::None,
             output: Default::default(),
             templates: Default::default(),
+            header_draft: None,
             pdf_menu_x: None,
             note_owner: None,
             field: Default::default(),
@@ -1424,8 +1444,10 @@ fn build_view(
             margin_dirty: false,
             margin_refresh: false,
             canvas_clicks: Default::default(),
+            paper_links: Default::default(),
             pan_samples: Default::default(),
             list: UniformListScrollHandle::new(),
+            thumb_zoom: sidebar::DEFAULT,
             list_page: None,
             loading: 0,
             pending: Default::default(),
@@ -1446,7 +1468,12 @@ fn build_view(
             encoding_anchor: Default::default(),
             theme_anchor: Default::default(),
             view_anchor: Default::default(),
+        };
+        view.init_window_panels(cx);
+        if let Some(id) = active {
+            view.init_reader_fold(id, cx);
         }
+        view
     })
 }
 impl TabEntry {
@@ -2132,7 +2159,7 @@ impl WorkspaceWindow {
                                 session.local_spread = true;
                                 session.rearrange(prefs.scroll_mode);
                             }
-                            session.deck=deck.map(presentation::Reader::new);
+                            session.deck = deck.map(|copy| presentation::Reader::new(copy, prefs.presentation_notes_open));
                             session.visible = activate;
                             a.sessions.insert(
                                 id,
@@ -2182,6 +2209,39 @@ impl WorkspaceWindow {
             s.file.borrow_mut().last_typing = None;
         }
     }
+    /// 降级只改本窗口的显示。打开目录、切换模式和 PDF 编辑跳转都不经过记忆入口。
+    fn adapt_drawer(&mut self, id: TabId, cx: &App) {
+        let caps = tab(cx, id).capabilities();
+        if tab(cx, id).picture().is_none()
+            && !(self.drawer == tree::DRAWER
+                && (tab(cx, id).path().is_some() || self.folder_home(cx).is_some()))
+            && !(self.drawer == 2 && tab(cx, id).flow_annotations())
+            && !Cmd::Drawer(self.drawer).supported(caps)
+        {
+            if let Some(i) = (0..3).find(|&i| Cmd::Drawer(i).supported(caps)) {
+                self.drawer = i;
+            } else {
+                self.side = false;
+            }
+        }
+    }
+    fn remember_drawer(&self, selected: bool, cx: &mut Context<Self>) {
+        if self.app_fullscreen() || self.frame.bare || self.editing_pdf(cx).is_some() {
+            return;
+        }
+        // 仅手动选中面板时更新类型。关闭自动显示的文件树不应改掉之前的批注偏好。
+        if selected && self.side {
+            let panel = match self.drawer {
+                0 => config::SidebarPanel::Outline,
+                1 => config::SidebarPanel::Thumbnails,
+                2 => config::SidebarPanel::Annotations,
+                tree::DRAWER => config::SidebarPanel::Files,
+                _ => return,
+            };
+            set_pref_leaf(cx, "sidebar_panel", panel);
+        }
+        self.remember_panel("sidebar_open", self.side, cx);
+    }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         // 默认主页可能共用同一个 WebView，切换前必须先按旧标签归还整窗。
         if self.nav.active != Some(id) {
@@ -2191,6 +2251,7 @@ impl WorkspaceWindow {
         if self.nav.reading() != Some(id) {
             self.cancel_flow_brush();
             self.cancel_previous_reader();
+            self.paper_links = Default::default();
             self.canvas_clicks = Default::default();
         }
         self.extensions.immersive = None;
@@ -2227,18 +2288,7 @@ impl WorkspaceWindow {
         if !caps.canvas_annotations {
             self.pen = false;
         }
-        if tab(cx, id).picture().is_none()
-            && !(self.drawer == tree::DRAWER
-                && (tab(cx, id).path().is_some() || self.folder_home(cx).is_some()))
-            && !(self.drawer == 2 && tab(cx, id).flow_annotations())
-            && !Cmd::Drawer(self.drawer).supported(caps)
-        {
-            if let Some(i) = (0..3).find(|&i| Cmd::Drawer(i).supported(caps)) {
-                self.drawer = i;
-            } else {
-                self.side = false;
-            }
-        }
+        self.adapt_drawer(id, cx);
         self.prepare_visible(id, w, cx);
         if self.modal != Modal::Settings {
             self.modal = Modal::None;
@@ -2248,6 +2298,7 @@ impl WorkspaceWindow {
             self.restore_flow_draft(id, cx);
         }
         self.reveal = true;
+        self.list = Default::default();
         self.list_page = None;
         w.set_window_title(&tab(cx, id).window_title());
         cx.notify();
@@ -3518,7 +3569,10 @@ impl WorkspaceWindow {
             Print => self.print_document(w, cx),
             Open | OpenSeparate => self.choose(cmd == OpenSeparate, w, cx),
             OpenDirectory => self.choose_directory(w, cx),
-            Tree => self.toggle_tree(cx),
+            Tree => {
+                self.toggle_tree(cx);
+                self.remember_drawer(true, cx);
+            }
             Close => {
                 if let Some(id) = self.nav.active
                     && (!self.nav.home || tab(cx, id).is_surface())
@@ -3586,6 +3640,8 @@ impl WorkspaceWindow {
                         pref,
                         Preference::Language(_)
                             | Preference::FullscreenHover
+                            | Preference::ToolbarCollapseButton
+                            | Preference::HudCollapseButton
                             | Preference::FitMargin
                             | Preference::RememberZoom
                             | Preference::BoundaryHint
@@ -3640,19 +3696,28 @@ impl WorkspaceWindow {
                 extensions::choose_home(i, j, cx);
             }
             Side => {
-                if self.drawer == tree::DRAWER {
+                let switch = self.drawer == tree::DRAWER;
+                if switch {
                     self.drawer = 0;
                     self.side = true;
                 } else {
                     self.side = !self.side;
                 }
+                if let Some(id) = self.nav.reading() {
+                    self.adapt_drawer(id, cx);
+                }
+                self.remember_drawer(switch, cx);
                 self.list_page = None;
             }
             Drawer(i) => {
                 // 旧入口只存在于抽屉内；根层按钮也要能唤起尚未展开的抽屉。
                 self.clean = false;
                 self.side = true;
+                if self.drawer != i {
+                    self.list = Default::default();
+                }
                 self.drawer = i;
+                self.remember_drawer(true, cx);
                 self.list_page = None;
             }
             Settings | Reading => {
@@ -3750,14 +3815,14 @@ impl WorkspaceWindow {
                     }
                 }
             }
-            // 右键解除临时折叠不写配置，也不把工作区继承值变成显式覆盖。
+            // 菜单传回原策略表示只展开工具栏，不能把继承的策略保存成工作区覆盖。
             Toolbar(v)
                 if old != Modal::Settings
                     && self.toolbar_folded
                     && v == prefs(cx).toolbar
                     && v.visible(self.clean && !self.nav.home) =>
             {
-                self.toolbar_folded = false;
+                self.set_toolbar_folded(false, cx);
             }
             Layout(_) | CoverPage | Order(_) | Scroll(_) | AutoHud | PinReaderHud
             | ToolbarCounter | Minimap | SelectionBar | FreeAnchor | Seam | Gap(_) | Swap
@@ -3768,10 +3833,7 @@ impl WorkspaceWindow {
                 let previous = a.config.clone();
                 let c = previous.prefs(scope);
                 let result = match cmd {
-                    Toolbar(v) => {
-                        self.toolbar_folded = false;
-                        a.config.set_leaf(scope, "toolbar", v)
-                    }
+                    Toolbar(v) => a.config.set_leaf(scope, "toolbar", v),
                     Hud(v) => a.config.set_leaf(scope, "hud", v),
                     PinReaderHud => {
                         // 直接写当前作用域的一片叶子，不走 Prefer 的设置弹窗。
@@ -4176,6 +4238,11 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        if key == "escape" && self.side_interaction() {
+            self.cancel_interaction(cx);
+            cx.stop_propagation();
+            return;
+        }
         match self.pdf_key(k, w, cx) {
             pdf_edit::KeyOutcome::Consumed => {
                 cx.stop_propagation();
@@ -4442,6 +4509,8 @@ fn search_terms_stay_one_parameter() {
 impl Render for WorkspaceWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.validate_rail_drag(cx);
+        self.thumb_frame(w, cx);
+        self.sync_header(cx);
         self.validate_tree_resize(cx);
         if self
             .nav
@@ -4783,10 +4852,12 @@ impl Render for WorkspaceWindow {
                                 .h_full()
                                 .overflow_hidden()
                                 .child(
-                                    (if self.drawer == tree::DRAWER {
+                                    (if self.modal == Modal::PdfPanel(pdf_edit::Menu::Header) {
+                                        div()
+                                    } else if self.drawer == tree::DRAWER {
                                         self.tree_panel(id, w, cx)
                                     } else {
-                                        self.sidebar(id, &v, cx)
+                                        self.sidebar(id, &v, w, cx)
                                     })
                                     .absolute()
                                     .right_0()
@@ -4796,10 +4867,18 @@ impl Render for WorkspaceWindow {
                         );
                     }
                     let spec = self.pane_rail(id, w, cx);
-                    let rail = self.rail(id, &v, spec, width > 0. && self.drawer == 1, cx);
+                    let rail = self.rail(
+                        id,
+                        &v,
+                        spec,
+                        width > 0.
+                            && self.drawer == 1
+                            && self.modal != Modal::PdfPanel(pdf_edit::Menu::Header),
+                        cx,
+                    );
                     root = root.child(
                         host.host().child(
-                            body.child(self.deck_reader(id, &v, cx))
+                            body.child(self.deck_reader(id, &v, w, cx))
                                 .children(rail)
                                 .child(self.find_space()),
                         ),
@@ -4972,5 +5051,8 @@ impl Render for WorkspaceWindow {
             .absolute()
             .inset_0(),
         )
+        // 唯一的键盘焦点仍在根；活动阅读栏通过 aria_active_descendant 代报。
+        .id("workspace")
+        .role(gpui::Role::Group)
     }
 }

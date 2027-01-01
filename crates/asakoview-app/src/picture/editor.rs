@@ -297,6 +297,14 @@ fn next_revision() -> u64 {
 }
 
 impl Editor {
+    /// 单图和批处理各有初值。新队列复制样板编辑内容，但不复制单图侧栏状态。
+    pub(super) fn init_sidebar(&mut self, c: &PicturePrefs) {
+        self.collapsed = if self.is_batch() {
+            c.batch_sidebar_folded
+        } else {
+            c.editor_sidebar_folded
+        };
+    }
     fn fresh() -> Self {
         Self {
             quality: 85,
@@ -618,7 +626,9 @@ impl WorkspaceWindow {
         let candidate = raster::take_preview(pic_mut(cx, id));
         // 纹理已交接，让浏览原图和瓦片先释放，再在后台核对原件。
         raster::clear(id, cx);
-        pic_mut(cx, id).editor = Editor::fresh();
+        let mut editor = Editor::fresh();
+        editor.init_sidebar(&prefs(cx).pictures);
+        pic_mut(cx, id).editor = editor;
         self.load_edit_preview(id, candidate, cx);
         w.set_window_title(&tab(cx, id).window_title());
     }

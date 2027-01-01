@@ -62,6 +62,7 @@ impl DocumentSession {
         self.jump(page);
         if self.source.active {
             self.source.target = None;
+            self.source.destination = Some(page);
             let f = &mut self.source.flow;
             f.move_to(0, false);
             f.reveal = false;

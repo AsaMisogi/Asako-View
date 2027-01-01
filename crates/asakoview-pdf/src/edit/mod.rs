@@ -2,6 +2,7 @@
 mod apply;
 pub(crate) mod export;
 mod font;
+pub(crate) mod header;
 mod pages;
 mod probe;
 
@@ -19,6 +20,36 @@ use std::{collections::BTreeMap, path::Path};
 
 fn doc_handle(doc: &PdfDocument<'_>) -> FPDF_DOCUMENT {
     doc.bindings().get_handle_from_document(doc)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restriction {
+    Encrypted,
+    ReadOnly,
+    Signed,
+}
+pub(crate) fn restriction(doc: &PdfDocument<'_>) -> Option<Restriction> {
+    let b = doc.bindings();
+    let raw = doc_handle(doc);
+    // SAFETY: 在活动只读文档上查询，不对 UI 暴露任何句柄。
+    unsafe {
+        if b.FPDF_GetSecurityHandlerRevision(raw) >= 0 {
+            Some(Restriction::Encrypted)
+        } else if b.FPDF_GetDocPermissions(raw) & 8 == 0 {
+            Some(Restriction::ReadOnly)
+        } else if b.FPDF_GetSignatureCount(raw) != 0 {
+            Some(Restriction::Signed)
+        } else {
+            None
+        }
+    }
+}
+fn check_edit(doc: &PdfDocument<'_>) -> Result<()> {
+    match restriction(doc) {
+        Some(Restriction::Encrypted) => anyhow::bail!("不能编辑加密 PDF"),
+        Some(Restriction::Signed) => anyhow::bail!("不能修改已签名文档"),
+        Some(Restriction::ReadOnly) => anyhow::bail!("文档禁止修改"),
+        None => Ok(()),
+    }
 }
 fn has_layer(s: &EditSnapshot, slot: &PageSlot) -> Result<bool> {
     Ok(
@@ -100,11 +131,27 @@ pub(crate) fn preview(
     let page = doc.pages().get(i.try_into()?)?;
     let b = page.bindings();
     let raw = doc_handle(&doc);
-    let mut fonts = font::Fonts::new(b, raw, s.changes.get(&id).into_iter());
-    if let Some(changes) = s.changes.get(&id) {
-        apply::apply(raw, &page, id, changes, &mut fonts)?;
+    let at = s.pages.iter().position(|p| p.id == id).unwrap();
+    let plan = header::Plan {
+        mode: &s.header_footer,
+        i: at,
+        n: s.pages.len(),
+        size: slot.size(),
+    };
+    let mut fonts = font::Fonts::new(b, raw, s.changes.get(&id).into_iter(), plan.chars()?);
+    if s.changes.contains_key(&id) || s.header_footer != HeaderFooter::Keep {
+        apply::apply(
+            raw,
+            &page,
+            id,
+            s.changes.get(&id).unwrap_or(&PageChanges::default()),
+            slot.turn,
+            plan,
+            &mut fonts,
+        )?;
+    } else {
+        rotate(&page, slot.turn)?;
     }
-    rotate(&page, slot.turn)?;
     if has_layer(s, slot)? {
         // 预览上方由前端画本地矢量层，底图不能再画一次。
         save::replace_marks(
@@ -125,6 +172,7 @@ fn stage_pdf(
     s: &EditSnapshot,
     selected: &[usize],
     annotations: bool,
+    renumber: bool,
     temp: &mut tempfile::NamedTempFile,
     monitor: &dyn Fn(Option<(usize, usize)>) -> Result<()>,
 ) -> Result<()> {
@@ -138,6 +186,21 @@ fn stage_pdf(
             by_page.entry(m.annotation.page).or_default().push(m);
         }
     }
+    if let Some(rule) = s.header_footer.rule() {
+        rule.validate(s.pages.len())?;
+    }
+    let mode = s.header_footer.selection(s.pages.len(), selected, renumber);
+    let plan = |at: usize| header::Plan {
+        mode: &mode,
+        i: at,
+        n: selected.len(),
+        size: s.pages[selected[at]].size(),
+    };
+    let mut extra = std::collections::BTreeSet::new();
+    for at in 0..selected.len() {
+        cancel()?;
+        extra.extend(plan(at).chars()?);
+    }
     let mut checks = BTreeMap::new();
     let mut rotations = BTreeMap::new();
     {
@@ -149,6 +212,7 @@ fn stage_pdf(
             selected
                 .iter()
                 .filter_map(|&i| s.changes.get(&s.pages[i].id)),
+            extra,
         );
         for (at, &i) in selected.iter().enumerate() {
             monitor(Some((at + 1, selected.len())))?;
@@ -156,18 +220,31 @@ fn stage_pdf(
             let marks = by_page.get(&i).map(Vec::as_slice).unwrap_or_default();
             let changes = s.changes.get(&slot.id);
             let mirror = has_layer(s, slot)? || !marks.is_empty();
-            if !mirror && changes.is_none() && slot.turn == Rotation::R0 {
+            if mode == HeaderFooter::Keep
+                && !mirror
+                && changes.is_none()
+                && slot.turn == Rotation::R0
+            {
                 continue;
             }
             let page = doc.pages().get(at.try_into()?)?;
-            if let Some(c) = changes {
+            if changes.is_some() || mode != HeaderFooter::Keep {
                 checks.insert(
                     at,
-                    apply::apply(raw, &page, slot.id, c, &mut fonts)
-                        .with_context(|| format!("第 {} 页改字失败", i + 1))?,
+                    apply::apply(
+                        raw,
+                        &page,
+                        slot.id,
+                        changes.unwrap_or(&PageChanges::default()),
+                        slot.turn,
+                        plan(at),
+                        &mut fonts,
+                    )
+                    .with_context(|| format!("第 {} 页改字失败", i + 1))?,
                 );
+            } else {
+                rotate(&page, slot.turn)?;
             }
-            rotate(&page, slot.turn)?;
             if slot.turn != Rotation::R0 {
                 rotations.insert(at, page.rotation()?);
             }
@@ -240,7 +317,9 @@ pub(crate) fn commit(
     let (target, baseline) = save::target_for(path, copy, s.source_stamp)?;
     let mut temp = save::stage(target)?;
     let selected: Vec<_> = (0..s.pages.len()).collect();
-    stage_pdf(pdfium, path, s, &selected, true, &mut temp, &|_| Ok(()))?;
+    stage_pdf(pdfium, path, s, &selected, true, false, &mut temp, &|_| {
+        Ok(())
+    })?;
     save::publish(
         temp.into_temp_path(),
         path,

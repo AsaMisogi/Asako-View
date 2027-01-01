@@ -487,14 +487,21 @@ impl WorkspaceWindow {
                 .child(
                     row()
                         .id(("close-layer", id))
+                        .map(|b| {
+                            #[cfg(all(test, windows))]
+                            let b = book_position::probe(b, book_position::Probe::LayersClose);
+                            b
+                        })
                         .size(px(25.))
                         .justify_center()
                         .cursor_pointer()
                         .rounded_md()
                         .hover(move |s| s.bg(t.soft))
                         .child(icon("close", 14.))
-                        .on_click(cx.listener(move |_, _, _, cx| {
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            // 面板内的关闭与工具栏同属手动选择；无图层时的自动隐藏不经过这里。
                             pic_mut(cx, id).layers.open = false;
+                            v.remember_panel("pictures.layers_open", false, cx);
                             cx.notify();
                         })),
                 ),

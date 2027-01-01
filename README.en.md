@@ -306,7 +306,7 @@ In **Settings → Shortcuts**, click a binding and press the new keys. Backspace
 | `Ctrl + S` / `Ctrl + Shift + S` | Save document or annotations / Save as |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo (Text, PDF annotations, Image Editor) |
 | `Wheel` / `Ctrl + Wheel` | Scroll / zoom documents (in Image Viewer: wheel zooms and `Ctrl+Wheel` switches images by default; customizable in Settings) |
-| Wheel over the page counter | In images and PDFs, scroll up for the previous page or spread and down for the next. Click the number to jump. |
+| Wheel over the top / bottom page counter | In images, PDFs, e-books, and PPTs, scroll or click the arrows to turn pages/spreads, and click the number to jump. |
 | `Ctrl + =` / `-` / `0` / `1` / `2` | Zoom in / out / 100% actual size / fit width / fit page |
 | `Ctrl + Alt + =` / `-` / `0` | Increase / decrease / reset text reading font size |
 | `Ctrl + Alt + [` / `]` / `Alt + Z` | Adjust text reading margins / toggle source word wrap |

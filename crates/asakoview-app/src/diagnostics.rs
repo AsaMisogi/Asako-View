@@ -91,6 +91,14 @@ pub fn decode_reason(issue: &asakoview_image::DecodeIssue) -> String {
     format!("{} · {stage} · {why}", container(&issue.probe))
 }
 pub fn reason(e: &anyhow::Error) -> String {
+    if let Some(issue) = e.downcast_ref::<asakoview_core::pdf_edit::HeaderFontIssue>() {
+        return trf!(
+            "第 {} 页槽位 {} 无法嵌入：{}",
+            issue.page,
+            issue.slot,
+            issue.glyphs
+        );
+    }
     if let Some(issue) = e.downcast_ref::<asakoview_image::DecodeIssue>() {
         return decode_reason(issue);
     }

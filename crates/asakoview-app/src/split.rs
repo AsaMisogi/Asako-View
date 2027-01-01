@@ -913,7 +913,7 @@ impl WorkspaceWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.deck_reader(id, &v, cx))
+                    .child(self.deck_reader(id, &v, w, cx))
                     .children(self.rail(id, &v, rail, false, cx))
             };
             // 先注册捕获再绘制正文。首次滚轮、单击和右键就交给指针所在栏，

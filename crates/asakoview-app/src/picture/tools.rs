@@ -412,13 +412,15 @@ impl WorkspaceWindow {
     ) {
         match tool {
             Tool::Filmstrip => {
-                let f = &mut pic_mut(cx, id).filmstrip;
-                f.open = !f.open;
+                let open = !pic(cx, id).filmstrip.open;
+                pic_mut(cx, id).filmstrip.open = open;
+                self.remember_panel("pictures.filmstrip_open", open, cx);
                 cx.notify();
             }
             Tool::Layers => {
-                let l = &mut pic_mut(cx, id).layers;
-                l.open = !l.open;
+                let open = !pic(cx, id).layers.open;
+                pic_mut(cx, id).layers.open = open;
+                self.remember_panel("pictures.layers_open", open, cx);
                 cx.notify();
             }
             Tool::Ground => self.show_paper_menu(true, w, cx),

@@ -338,7 +338,11 @@ fn deliver(
     view.parked = false;
     let r = &mut state(cx).routing;
     if let Some(name) = b.name {
-        r.named.insert(id, (name, entity));
+        // open_window 时路由尚未绑定，首次投递才知道命名工作区的有效值。
+        // 向同一窗口继续投递文件不能重置刚刚手动改变的栏。
+        if r.named.insert(id, (name, entity)).is_none() {
+            view.init_window_panels(cx);
+        }
     } else if !b.separate || r.ordinary.is_none() {
         r.ordinary = Some(id);
     }
@@ -788,4 +792,104 @@ mod tests {
         assert_eq!(explicit.len(), 2);
         assert_eq!(explicit[0].name, None);
     }
+}
+
+/// 不能只测 WindowPrefs：生产路由在构造器返回以后才知道窗口属于哪个工作区。
+#[cfg(windows)]
+#[test]
+#[ignore = "Windows GPUI：命名工作区首次投递及草稿另存为 Markdown"]
+fn workspace_panel_defaults() -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let file = Rc::new(RefCell::new(TextFile::draft("未命名.txt".into())?));
+        let scope = Some("写作");
+        let id = reader.update(cx, |v, w, cx| -> anyhow::Result<_> {
+            let a = state(cx);
+            a.config.add_workspace("写作", vec![]);
+            a.config.set_leaf(scope, "toolbar_folded", true)?;
+            a.config.set_leaf(scope, "sidebar_open", true)?;
+            a.config
+                .set_leaf(scope, "sidebar_panel", config::SidebarPanel::Thumbnails)?;
+            Preference::ToolbarCollapseButton.apply(a, scope)?;
+            deliver(
+                v,
+                Batch {
+                    name: Some("写作".into()),
+                    ..Default::default()
+                },
+                vec![],
+                w,
+                cx,
+            );
+            ensure!(v.toolbar_folded && v.side && v.drawer == 1);
+            ensure!(
+                !v.preferences(cx).show_toolbar_collapse_button
+                    && app(cx).config.show_toolbar_collapse_button
+            );
+            v.add_text(file.clone(), true, false, None, w, cx);
+            let id = v.nav.reading().unwrap();
+            ensure!(
+                v.toolbar_progress(false, cx) == 0.
+                    && v.drawer != 1
+                    && v.preferences(cx).sidebar_panel == config::SidebarPanel::Thumbnails
+            );
+            // 草稿打开后才更新工作区初值。另存成功时应取最新值，而不是构造时的旧值。
+            state(cx)
+                .config
+                .set_leaf(scope, "markdown_format_folded", true)?;
+            v.write_text(
+                id,
+                file.clone(),
+                save::Destination::picked(tmp.path().join("记事.md"), true)?,
+                None,
+                w,
+                cx,
+            );
+            Ok(id)
+        })??;
+        let start = Instant::now();
+        while file.borrow().saving {
+            ensure!(start.elapsed() < Duration::from_secs(8));
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        reader.update(cx, |v, w, cx| -> anyhow::Result<()> {
+            let s = tab(cx, id).text().unwrap();
+            ensure!(
+                s.file.borrow().writing_markdown()
+                    && s.format_folded
+                    && s.format_open.value() == 0.
+            );
+            v.set_toolbar_folded(false, cx);
+            ensure!(!v.preferences(cx).toolbar_folded && !app(cx).config.toolbar_folded);
+            // F11 只改总开关和本窗临时展开；同一作用域再投递不能重种上栏。
+            v.set_toolbar_folded(true, cx);
+            v.act(Cmd::BarsToggle, w, cx);
+            v.act(Cmd::BarsToggle, w, cx);
+            deliver(
+                v,
+                Batch {
+                    name: Some("写作".into()),
+                    ..Default::default()
+                },
+                vec![],
+                w,
+                cx,
+            );
+            ensure!(
+                !v.toolbar_folded
+                    && v.preferences(cx).toolbar_folded
+                    && !app(cx).config.toolbar_folded
+            );
+            Ok(())
+        })??;
+        Ok(())
+    })
 }

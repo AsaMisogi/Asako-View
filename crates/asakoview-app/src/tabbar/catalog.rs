@@ -138,6 +138,21 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         _ => (tr("子菜单"), "more", 0, ""),
     }
 }
+/// 只移动五种文档栏的默认右轨。有效补丁包含母版和当前工作区；
+/// 改名或显隐不等于拖动，显式移回根层（空父组）也算用户指定位置。
+pub(super) fn default_rail(c: &WindowPrefs, surface: Surface) -> bool {
+    use Surface::*;
+    matches!(
+        surface,
+        PdfToolbar | EbookToolbar | OfficeToolbar | PresentationToolbar | TextToolbar
+    ) && c
+        .workbench
+        .surfaces
+        .get(&surface)
+        .and_then(|s| s.nodes.get("minimap"))
+        .is_none_or(|d| d.order.is_none() && d.parent.is_none())
+}
+
 /// 模板未列出的原有宿主专属入口也允许单独调整；与内置节点共享稀疏差量。
 pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<LayoutNode> {
     use Surface::*;
@@ -314,6 +329,18 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
         });
     }
 
+    // 工作台预览和实际构建共用排序。仅改变本次解析的右轨，不移动模板中任何旧编号。
+    if default_rail(a.config.prefs(scope), surface) {
+        let end = items
+            .iter()
+            .filter(|n| n.parent.is_empty() && n.id != "minimap")
+            .map(|n| n.order)
+            .max()
+            .unwrap_or_default();
+        if let Some(rail) = items.iter_mut().find(|n| n.id == "minimap") {
+            rail.order = end.saturating_add(1024);
+        }
+    }
     if surface != EditorToolbar {
         items.sort_by_key(|n| n.order);
     }
@@ -832,7 +859,7 @@ impl Build<'_> {
                 SelectionBar => c.show_selection_bar,
                 Hud(_) => {
                     label = tr("显示底部阅读栏").into();
-                    v.hud_visible(cx)
+                    v.hud_visible(cx) && v.folded_hud(cx).is_none()
                 }
                 Toolbar(_) => {
                     !v.document_toolbar_folded(cx) && c.toolbar.visible(v.clean && !v.nav.home)
@@ -1311,5 +1338,82 @@ fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> an
     assert_eq!(direct(surface, &a)[0], "reveal");
     a.config.revert_surface(None, surface)?;
     assert_eq!(direct(surface, &a), root);
+    Ok(())
+}
+
+#[test]
+fn document_rail_follows_more_unless_explicitly_placed() -> anyhow::Result<()> {
+    use Surface::*;
+    use config::workbench::NodeDelta;
+    let mut a = AppState::new(true);
+    a.config.add_workspace("A", vec![]);
+    let scope = Some("A");
+    for surface in [
+        PdfToolbar,
+        EbookToolbar,
+        OfficeToolbar,
+        PresentationToolbar,
+        TextToolbar,
+    ] {
+        let root = |a: &AppState| {
+            nodes(a, scope, surface)
+                .into_iter()
+                .filter(|n| n.parent.is_empty() && n.visible)
+                .map(|n| n.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(root(&a).last().unwrap(), "minimap");
+        a.config.set_node_delta(
+            scope,
+            surface,
+            "minimap",
+            NodeDelta {
+                title: Some("导航".into()),
+                visible: Some(true),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(root(&a).last().unwrap(), "minimap");
+        // 母版显式拖动，工作区只改标题也应继承顺序。
+        a.config.set_node_delta(
+            None,
+            surface,
+            "minimap",
+            NodeDelta {
+                order: Some(0),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(root(&a)[0], "minimap");
+        a.config.revert_surface(None, surface)?;
+        a.config.set_node_delta(
+            scope,
+            surface,
+            "minimap",
+            NodeDelta {
+                parent: Some("more".into()),
+                ..Default::default()
+            },
+        )?;
+        assert!(!root(&a).iter().any(|n| n == "minimap"));
+        assert_eq!(
+            nodes(&a, scope, surface)
+                .iter()
+                .filter(|n| n.id == "minimap" && n.parent == "more")
+                .count(),
+            1
+        );
+        a.config.revert_surface(scope, surface)?;
+        a.config.set_node_delta(
+            scope,
+            surface,
+            "minimap",
+            NodeDelta {
+                visible: Some(false),
+                ..Default::default()
+            },
+        )?;
+        assert!(!root(&a).iter().any(|n| n == "minimap"));
+    }
     Ok(())
 }

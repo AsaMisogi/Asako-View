@@ -927,14 +927,23 @@ impl WorkspaceWindow {
                 section(t)
                     .child(policies(tr("顶部工具栏"), c.toolbar, Cmd::Toolbar))
                     .child(divider(t))
-                    .child(setting(tr("在顶部工具栏显示 PDF 和电子书页码")).child(self.switch(
+                    .child(row().justify_between().gap_3().py_2()
+                        .child(col().flex_1().min_w_0().gap_1().child(tr("显示上方工具栏收起按钮"))
+                            .child(caption(t, tr("关闭后隐藏顶部工具栏和 Markdown 格式栏的收起箭头。"))))
+                        .child(self.switch(live, Cmd::Prefer(Preference::ToolbarCollapseButton), c.show_toolbar_collapse_button, cx)))
+                    .child(divider(t))
+                    .child(setting(tr("在顶部工具栏显示页码和翻页箭头")).child(self.switch(
                         live, Cmd::ToolbarCounter, c.show_toolbar_page_counter, cx,
                     )))
                     .child(divider(t))
                     .when(
                         self.supports(Cmd::ViewMenu, cx) || self.nav.reading().is_some(),
-                        |d| d.child(policies(tr("底部阅读栏"), c.hud, Cmd::Hud)),
+                        |d| d.child(policies(tr("底部阅读栏"), c.hud, Cmd::Hud)).child(divider(t)),
                     )
+                    .child(row().justify_between().gap_3().py_2()
+                        .child(col().flex_1().min_w_0().gap_1().child(tr("显示下方工具栏收起按钮"))
+                            .child(caption(t, tr("关闭后隐藏底部阅读栏和图片栏的收起按钮。"))))
+                        .child(self.switch(live, Cmd::Prefer(Preference::HudCollapseButton), c.show_hud_collapse_button, cx)))
                     .child(divider(t))
                     .child(setting(tr("沉浸全屏鼠标靠近底部浮现下方栏")).child(self.switch(
                         live, Cmd::Prefer(Preference::FullscreenHover), c.fullscreen_bottom_bar_hover, cx,

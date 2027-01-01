@@ -7,7 +7,7 @@ use text_editor::Flow;
 use text_view::Painter;
 
 // 高位为页号、低位为该页 formatted_text 的字节；页眉、行号不是正文。
-const PAGE: usize = 1 << 32;
+pub(crate) const PAGE: usize = 1 << 32;
 #[derive(Default)]
 pub struct PdfSource {
     pub active: bool,
@@ -17,6 +17,8 @@ pub struct PdfSource {
     errors: HashMap<usize, String>,
     wanted: std::ops::Range<usize>,
     pub target: Option<(usize, usize)>,
+    // 搜索目标含页内命中序号，与手动翻到哪一页是两件事。这里仅记本次跳页意图。
+    pub(crate) destination: Option<usize>,
     // 代次和查询对整个窗口一致，页内命中使用压缩索引，随页一起淘汰。
     revision: u64,
     indexed: BTreeMap<usize, asakoview_text::buffer::MatchIndex>,
@@ -41,6 +43,30 @@ impl PdfSource {
         self.flow.reveal = false;
     }
     pub fn current(&self) -> usize {
+        let top = self.visible_top();
+        let list = &self.flow.list;
+        let Some(page) = self
+            .destination
+            .filter(|&p| p > top && p < list.item_count())
+        else {
+            return top;
+        };
+        // 例如两页短幻灯片可在一屏内放下，GPUI 会向上补齐视口，使第二页永远
+        // 无法置顶。只有列表确实触底且指定页可见时才保留该页，否则跟随真实滚动。
+        let viewport = list.viewport_bounds();
+        if list
+            .bounds_for_item(list.item_count() - 1)
+            .is_some_and(|b| b.bottom() <= viewport.bottom() + px(1.))
+            && list
+                .bounds_for_item(page)
+                .is_some_and(|b| b.top() < viewport.bottom() && b.bottom() > viewport.top())
+        {
+            page
+        } else {
+            top
+        }
+    }
+    fn visible_top(&self) -> usize {
         self.flow
             .list
             .logical_scroll_top()
@@ -153,7 +179,12 @@ pub fn prepare(id: TabId, cx: &mut App) {
         source.reset_search();
         return;
     }
-    let top = source.current().min(count - 1);
+    // 可见页和缓存范围必须从真实首行计算，不能因跳到末页而淘汰同屏前几页。
+    let top = source.visible_top().min(count - 1);
+    let current = source.current().min(count - 1);
+    if source.destination != Some(current) {
+        source.destination = None;
+    }
     if source.target.is_some_and(|(page, _)| page >= count) {
         source.target = None;
     }
@@ -240,8 +271,8 @@ pub fn prepare(id: TabId, cx: &mut App) {
     } else {
         source.target = None;
     }
-    if s.current() != top {
-        s.jump(top);
+    if s.current() != current {
+        s.jump(current);
         AppState::remember_soon(id, cx);
     }
     pump(id, cx);
@@ -305,6 +336,7 @@ impl Painter<'_> {
                                     v.notify(tr("已复制本页正文"), cx);
                                 }
                             } else {
+                                edit(cx, id).source.destination = Some(i);
                                 doc(cx, id).source.flow.scroll(i);
                                 v.toggle_mode(w, cx);
                             }

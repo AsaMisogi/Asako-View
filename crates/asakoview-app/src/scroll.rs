@@ -295,3 +295,79 @@ fn track_and_damping_are_bounded() {
         assert_eq!(pos, end);
     }
 }
+
+impl WorkspaceWindow {
+    /// 搜索与侧栏使用同一条命中带。先让虚拟列表完成 prepaint，再按真实溢出量画滑块。
+    pub(crate) fn list_track(
+        &self,
+        list: &gpui::UniformListScrollHandle,
+        id: TabId,
+        find: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = theme(cx);
+        let h = list.0.borrow().base_handle.clone();
+        let list = list.clone();
+        let drawer = self.drawer;
+        let dragging = if find {
+            matches!(self.drag, Some(Drag::FindScroll(..)))
+        } else {
+            matches!(self.drag, Some(Drag::SideScroll(..)))
+        };
+        div()
+            .flex_none()
+            .w(px(13.))
+            .h_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &gpui::MouseDownEvent, _, cx| {
+                    list.0.borrow_mut().deferred_scroll_to_item = None;
+                    let h = list.0.borrow().base_handle.clone();
+                    if let Some(track) = Track::measure(&h) {
+                        let offset = track.grab(f32::from(e.position.y - h.bounds().top()));
+                        v.drag = Some(if find {
+                            Drag::FindScroll(id, offset)
+                        } else {
+                            Drag::SideScroll(id, drawer, offset)
+                        });
+                        Track::drag(&h, e.position, offset);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |b, _, w, _| {
+                        if let Some(track) = Track::measure(&h) {
+                            let rect = Bounds::new(
+                                b.origin + point(px(2.), px(track.top)),
+                                size(px(7.), px(track.thumb)),
+                            );
+                            let color = if dragging {
+                                t.accent
+                            } else {
+                                mix(t.line, t.muted, 0.58)
+                            };
+                            w.paint_quad(gpui::fill(rect, color).corner_radii(px(3.5)));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+    pub(crate) fn side_list(
+        &self,
+        id: TabId,
+        content: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> Div {
+        row()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .child(content)
+            .child(self.list_track(&self.list, id, false, cx))
+    }
+}

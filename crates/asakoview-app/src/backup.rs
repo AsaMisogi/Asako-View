@@ -99,7 +99,17 @@ impl AppState {
         self.invalidate_fonts();
         for entry in self.sessions.values_mut() {
             let c = self.config.prefs(self.routing.scope(entry.owner));
+            // 导入是显式替换配置的边界，分别按恢复后的 owner 重新套用面板初值。
+            if let Some(p) = entry.picture_mut() {
+                p.init_panels(&c.pictures);
+            }
+            if let Some(t) = entry.text_mut() {
+                t.init_format_bar(c);
+            }
             let Some(s) = entry.pdf_mut() else { continue };
+            if let Some(deck) = s.deck.as_mut() {
+                deck.restore_notes(c.presentation_notes_open);
+            }
             s.free_anchor = c.free_zoom_anchor;
             s.arrange(c);
             s.gap(c.page_gap);
@@ -278,6 +288,18 @@ impl WorkspaceWindow {
                 state(cx).resume_writers();
                 AppState::observe_writers(cx);
                 if reload {
+                    for h in cx
+                        .windows()
+                        .into_iter()
+                        .filter_map(|h| h.downcast::<WorkspaceWindow>())
+                    {
+                        let _ = h.update(cx, |view, _, cx| {
+                            view.init_window_panels(cx);
+                            for id in view.nav.tabs.clone() {
+                                view.init_reader_fold(id, cx);
+                            }
+                        });
+                    }
                     let a = state(cx);
                     a.cache.dirty = true;
                     let mut removed = a
@@ -349,6 +371,13 @@ mod tests {
         fs::write(plugin.join("main.rhai"), "fn test(){}")?;
         let path = base.join(suggested_name());
         a.config.language = config::Language::Ja;
+        a.config.add_workspace("书桌", vec![]);
+        a.config
+            .set_leaf(None, "show_toolbar_collapse_button", false)?;
+        a.config
+            .set_leaf(Some("书桌"), "show_hud_collapse_button", false)?;
+        a.config
+            .set_leaf(Some("书桌"), "pictures.classic_bar_folded", true)?;
         a.config.update_source = config::UpdateSource::GitHub;
         let custom =
             config::CustomTheme::new("备份主题".into(), themes()[0].light, themes()[1].dark);
@@ -395,6 +424,9 @@ mod tests {
         a.config.remove_paper(preset.id)?;
         a.config.theme_id = "paper".into();
         a.config.fonts.heading_font.clear();
+        a.config
+            .set_leaf(None, "show_toolbar_collapse_button", true)?;
+        a.config.revert_all_overrides(Some("书桌"))?;
         a.notes
             .commit(&s, annotations::Annotate::Undo, None, None)?;
         fs::write(plugin.join("main.rhai"), "modified")?;
@@ -403,6 +435,9 @@ mod tests {
         let r = restored.unwrap();
         let rollback = r.rollback_path.clone();
         a.apply_restore(r)?;
+        let restored = a.config.prefs(Some("书桌"));
+        assert!(!restored.show_toolbar_collapse_button && !restored.show_hud_collapse_button);
+        assert!(a.config.show_hud_collapse_button && restored.pictures.classic_bar_folded);
         assert_eq!(a.update_source(), asakoview_update::Source::GitHub);
         assert_eq!(i18n::column(), 3);
         a.resume_writers();

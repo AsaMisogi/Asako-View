@@ -69,3 +69,7 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.12"
+
+[target.'cfg(windows)'.dev-dependencies]
+# 仅真窗测试用系统 UIA 客户端；生产端由 GPUI 现有的 AccessKit 适配器提供。
+windows = { version = "0.62", features = ["Win32_UI_Accessibility"] }

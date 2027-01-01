@@ -6,8 +6,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_ESCAPE};
 
 #[path = "flow_notes.rs"]
 mod flow_regression;
+#[path = "links.rs"]
+mod links;
 #[path = "reading.rs"]
 pub(crate) mod reading;
+#[path = "uia.rs"]
+mod uia;
 
 type Reader = WindowHandle<WorkspaceWindow>;
 type Async = gpui::AsyncApp;

@@ -13,6 +13,31 @@ impl<'a> Text<'a> {
         ensure!(!raw.is_null(), "文字页加载失败");
         Ok(Self { b, raw })
     }
+    /// PDFium 为同一基线上的左右槽插入分隔空格，GetText 可能把它归入左槽。
+    /// 只剔除明确标成 generated 的分隔符，不能 trim 用户实际输入的前后空格。
+    pub fn literal(&self, obj: FPDF_PAGEOBJECT) -> Result<String> {
+        let raw = self.object(obj)?;
+        if !raw.ends_with(' ') && !raw.starts_with(' ') {
+            return Ok(raw);
+        }
+        let mut units = vec![];
+        // SAFETY: self.raw 和 obj 属于同一活动页面；字符索引由该 TextPage 提供。
+        unsafe {
+            for i in 0..self.b.FPDFText_CountChars(self.raw) {
+                if self.b.FPDFText_GetTextObject(self.raw, i) == obj
+                    && self.b.FPDFText_IsGenerated(self.raw, i) == 0
+                {
+                    let u = self.b.FPDFText_GetUnicode(self.raw, i);
+                    if u <= 65535 {
+                        units.push(u as u16)
+                    } else if let Some(c) = char::from_u32(u) {
+                        units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+                    }
+                }
+            }
+        }
+        Ok(String::from_utf16(&units)?)
+    }
     pub fn object(&self, obj: FPDF_PAGEOBJECT) -> Result<String> {
         // PDFium 报字节数，不是 UTF-16 单元数；只剥离末尾的 NUL，不能 trim 原文。
         unsafe {
@@ -130,6 +155,7 @@ pub(super) fn scan(page: &PdfPage<'_>, page_id: PageId) -> Result<PdfEditProbe> 
     let text = Text::new(b, p)?;
     let mut images = vec![];
     let mut objects = HashMap::new();
+    let mut managed = std::collections::HashSet::new();
     let mut boxes = BTreeMap::<u64, (PdfTextBox, BTreeMap<usize, String>, usize)>::new();
     let mut lines: Vec<ProbedTextLine> = vec![];
     // SAFETY: 所有借用对象均来自当前页；字体由文字对象持有，不能自行 Close。
@@ -154,6 +180,10 @@ pub(super) fn scan(page: &PdfPage<'_>, page_id: PageId) -> Result<PdfEditProbe> 
             let rect = bounds(&space, l as _, bot as _, r as _, t as _);
             if kind == FPDF_PAGEOBJ_IMAGE {
                 images.push(rect);
+                continue;
+            }
+            if header::mark(b, o).is_some() {
+                managed.insert(o);
                 continue;
             }
             let mut m = FS_MATRIX {
@@ -257,6 +287,11 @@ pub(super) fn scan(page: &PdfPage<'_>, page_id: PageId) -> Result<PdfEditProbe> 
                 continue;
             }
             let obj = b.FPDFText_GetTextObject(raw, i);
+            // 原 TextPage 中仍有受管字形，不可再聚合成可编辑正文行。
+            if managed.contains(&obj) {
+                space_pending = false;
+                continue;
+            }
             let info = objects.get(&obj);
             let (mut l, mut r, mut bot, mut t, mut x, mut y) = (0., 0., 0., 0., 0., 0.);
             if b.FPDFText_GetCharBox(raw, i, &mut l, &mut r, &mut bot, &mut t) == 0 {

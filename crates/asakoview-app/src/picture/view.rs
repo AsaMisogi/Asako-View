@@ -898,9 +898,7 @@ impl WorkspaceWindow {
                 raster::clear(id, cx);
             }
             let p = pic_mut(cx, id);
-            if p.prefs.classic_bar != prefs.classic_bar {
-                p.bar_folded = false;
-            }
+            // 悬浮模式只暂停经典栏。切回来仍用本签的 bar_folded，而不是别签刚写的初值。
             p.prefs = prefs;
             if rescan {
                 self.refresh_folder(id, w, cx);
@@ -1415,9 +1413,11 @@ impl WorkspaceWindow {
             surface = surface.child(
                 self.expand_handle(id, sw * 0.5, handle, false, cx)
                     .bottom(px(6. + handle * 7.))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        pic_mut(cx, id).bar_folded = false;
-                        cx.notify();
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.focus_pane(id, w, cx);
+                        if v.nav.reading() == Some(id) {
+                            v.fold_classic(id, false, cx);
+                        }
                     })),
             );
         }

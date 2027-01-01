@@ -16,6 +16,13 @@ pub(super) fn formats() -> [(PdfExportFormat, &'static str, &'static str); 7] {
     ]
 }
 pub(crate) fn ranges(input: &str, count: usize) -> Option<Vec<RangeInclusive<usize>>> {
+    parse_ranges(input, count, true)
+}
+pub(super) fn parse_ranges(
+    input: &str,
+    count: usize,
+    unique: bool,
+) -> Option<Vec<RangeInclusive<usize>>> {
     let mut ranges = vec![];
     if input.trim().is_empty() {
         return Some(ranges);
@@ -25,7 +32,11 @@ pub(crate) fn ranges(input: &str, count: usize) -> Option<Vec<RangeInclusive<usi
         let (a, b) = part.split_once('-').unwrap_or((part, part));
         let first = a.trim().parse::<usize>().ok()?;
         let last = b.trim().parse::<usize>().ok()?;
-        if first == 0 || last < first || last > count || !(first..=last).all(|i| used.insert(i)) {
+        if first == 0
+            || last < first
+            || last > count
+            || unique && !(first..=last).all(|i| used.insert(i))
+        {
             return None;
         }
         ranges.push(first - 1..=last - 1);
@@ -43,6 +54,10 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !image && session(cx, book).scanning.is_some() {
+            return self.notify(tr("正在检查已有页眉和页脚…"), cx);
+        }
+        let has_headers = session(cx, book).snapshot.header_footer != HeaderFooter::Keep;
         let anchor =
             session(cx, book).snapshot.pages[doc(cx, self.nav.reading().unwrap()).current()].id;
         let revision_at_pick = session(cx, book).revision;
@@ -56,47 +71,70 @@ impl WorkspaceWindow {
         cx.spawn_in(w, async move |this, cx| {
             let result = async {
                 let Some(path) = rx.await??.and_then(|v| v.into_iter().next()) else {
-                    return Ok::<_, anyhow::Error>(vec![]);
+                    return Ok::<_, anyhow::Error>((vec![], None));
                 };
-                cx.background_spawn(async move {
-                    let source_stamp = stamp(&path)?;
-                    let mut out = vec![];
-                    if image {
-                        let (width, height) = image::image_dimensions(&path)?;
-                        anyhow::ensure!(
-                            width > 0
-                                && height > 0
-                                && u64::from(width) * u64::from(height) <= 32 * 1024 * 1024,
-                            tr("图片尺寸超限")
-                        );
-                        let mut slot = PageSlot::blank(
-                            PageId(revision() + (1 << 40)),
-                            PageMetrics {
-                                width: width as f64 * 0.75,
-                                height: height as f64 * 0.75,
-                            },
-                        );
-                        slot.source = PageSource::ImportedImage { path, source_stamp };
-                        out.push(slot);
-                    } else {
-                        let meta = engine
-                            .open_layer_background(path.clone(), None)
-                            .recv()
-                            .await??;
-                        drop(engine.close(meta.id));
-                        for (page_index, size) in meta.pages.into_iter().enumerate() {
-                            let mut slot = PageSlot::blank(PageId(revision() + (1 << 40)), size);
-                            slot.source = PageSource::ImportedPdf {
-                                path: path.clone(),
-                                page_index,
-                                source_stamp,
-                            };
+                let (slots, rule) = cx
+                    .background_spawn(async move {
+                        let mut rule = None;
+                        let source_stamp = stamp(&path)?;
+                        let mut out = vec![];
+                        if image {
+                            let (width, height) = image::image_dimensions(&path)?;
+                            anyhow::ensure!(
+                                width > 0
+                                    && height > 0
+                                    && u64::from(width) * u64::from(height) <= 32 * 1024 * 1024,
+                                tr("图片尺寸超限")
+                            );
+                            let mut slot = PageSlot::blank(
+                                PageId(revision() + (1 << 40)),
+                                PageMetrics {
+                                    width: width as f64 * 0.75,
+                                    height: height as f64 * 0.75,
+                                },
+                            );
+                            slot.source = PageSource::ImportedImage { path, source_stamp };
                             out.push(slot);
+                        } else {
+                            let meta = engine
+                                .open_layer_background(path.clone(), None)
+                                .recv()
+                                .await??;
+                            // 先完整探测外部来源，不能把跳过首页误认为没有规则。无论结果如何都释放探测文档。
+                            let found = engine.headers(meta.id, source_stamp).recv().await;
+                            drop(engine.close(meta.id));
+                            rule = found??;
+                            for (page_index, size) in meta.pages.into_iter().enumerate() {
+                                let mut slot =
+                                    PageSlot::blank(PageId(revision() + (1 << 40)), size);
+                                slot.source = PageSource::ImportedPdf {
+                                    path: path.clone(),
+                                    page_index,
+                                    source_stamp,
+                                };
+                                out.push(slot);
+                            }
                         }
+                        Ok::<_, anyhow::Error>((out, rule))
+                    })
+                    .await?;
+                if rule.is_some() && has_headers {
+                    let answer = cx
+                        .update(|w, cx| {
+                            w.prompt(
+                                gpui::PromptLevel::Warning,
+                                tr("导入页已有页眉和页脚"),
+                                Some(tr("导入后将按当前文档的规则替换或移除这些内容。")),
+                                &[tr("取消"), tr("继续导入")],
+                                cx,
+                            )
+                        })?
+                        .await?;
+                    if answer != 1 {
+                        return Ok((vec![], None));
                     }
-                    Ok(out)
-                })
-                .await
+                }
+                Ok((slots, rule))
             }
             .await;
             let _ = this.update_in(cx, |v, _, cx| {
@@ -110,10 +148,10 @@ impl WorkspaceWindow {
                     return v.notify(tr("文档已修改，请重新选择要插入的文件"), cx);
                 }
                 match result {
-                    Ok(slots) if !slots.is_empty() => {
+                    Ok((slots, rule)) if !slots.is_empty() => {
                         if let Some(i) = session(cx, book).page(anchor) {
                             edit(cx, v.nav.reading().unwrap()).jump(i);
-                            v.pages_pdf(book, Action::Import(image), slots, cx)
+                            v.pages_pdf(book, Action::Import(image), slots, rule, cx)
                         }
                     }
                     Ok(_) => {}
@@ -126,6 +164,9 @@ impl WorkspaceWindow {
 
     pub(super) fn export_pdf(&mut self, book: DocumentId, cx: &mut Context<Self>) {
         let e = session(cx, book);
+        if e.scanning.is_some() {
+            return self.notify(tr("正在检查已有页眉和页脚…"), cx);
+        }
         let total = e.snapshot.pages.len();
         let Some(pages) = ranges(&self.field.value, total) else {
             return self.notify(tr("页码超出范围或重复，请输入如 1-3,5"), cx);
@@ -201,6 +242,9 @@ impl WorkspaceWindow {
     }
 
     pub fn commit_pdf_edit(&mut self, book: DocumentId, w: &Window, cx: &mut Context<Self>) {
+        if session(cx, book).scanning.is_some() {
+            return self.save_error(tr("正在检查已有页眉和页脚…"), cx);
+        }
         if session(cx, book).busy() {
             return;
         }
@@ -215,7 +259,17 @@ impl WorkspaceWindow {
         let e = session(cx, book);
         let path = e.original.path.clone();
         let key = file_key(&path);
-        let snapshot = e.snapshot.clone();
+        let mut snapshot = e.snapshot.clone();
+        // 只改普通文字时不重嵌原有页眉字体，保留 PDF 既有资源。真正改变页序或方向则必须重算。
+        if e.source_rule.is_some()
+            && snapshot.header_footer.rule() == e.source_rule.as_deref()
+            && e.original.pages.len() == snapshot.pages.len()
+            && snapshot.pages.iter().enumerate().all(|(i, p)| {
+                p.turn == Rotation::R0 && matches!(p.source,PageSource::Original{index} if index==i)
+            })
+        {
+            Arc::make_mut(&mut snapshot).header_footer = HeaderFooter::Keep;
+        }
         let a = state(cx);
         if !a.writing.insert(key.clone()) {
             return self.save_error(tr("正在保存这本书"), cx);
@@ -316,6 +370,7 @@ impl WorkspaceWindow {
                 if failed {
                     return Err(tr("PDF 已写入，请关闭后重新打开").into());
                 }
+                discover_headers(next, cx);
                 side.map_err(|e| trf!("PDF 已写入，本地状态保存失败：{e}", [e]))?;
                 Ok(next)
             });

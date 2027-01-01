@@ -89,6 +89,7 @@ pub(crate) struct Task<'a> {
     opts: PdfExportOptions,
     cancel: Arc<AtomicBool>,
     selected: Vec<usize>,
+    mode: HeaderFooter,
     marks: BTreeMap<usize, Vec<usize>>,
     at: usize,
     output: Output,
@@ -113,6 +114,9 @@ impl<'a> Task<'a> {
     ) -> Result<Option<Self>> {
         check(&cancel)?;
         let selected = selected(&s, &opts)?;
+        if let Some(rule) = s.header_footer.rule() {
+            rule.validate(s.pages.len())?;
+        }
         ensure!(
             !opts.output.try_exists()?,
             "导出目标已存在，请选择新文件或新目录"
@@ -125,6 +129,7 @@ impl<'a> Task<'a> {
                 &s,
                 &selected,
                 opts.include_annotations,
+                opts.renumber,
                 &mut file,
                 &|page| {
                     check(&cancel)?;
@@ -179,7 +184,11 @@ impl<'a> Task<'a> {
                 marks.entry(m.annotation.page).or_default().push(i);
             }
         }
+        let mode = s
+            .header_footer
+            .selection(s.pages.len(), &selected, opts.renumber);
         Ok(Some(Self {
+            mode,
             pdfium,
             path,
             doc,
@@ -211,10 +220,17 @@ impl<'a> Task<'a> {
             &self.s,
             i,
             &marks,
-            |page, id| {
+            header::Plan {
+                mode: &self.mode,
+                i: self.at,
+                n: self.selected.len(),
+                size: self.s.pages[i].size(),
+            },
+            matches!(self.opts.format, Txt | Markdown | Docx),
+            |page, id, bands| {
                 check(&self.cancel)?;
                 self.output
-                    .write_page(page, id, &self.opts, self.at, &marks, &self.cancel)
+                    .write_page(page, id, &self.opts, self.at, &marks, &self.cancel, bands)
             },
         )?;
         self.at += 1;
@@ -273,6 +289,7 @@ impl Output {
         at: usize,
         marks: &[&LocalMark],
         cancel: &AtomicBool,
+        bands: Bands,
     ) -> Result<()> {
         let file = self.file.as_file_mut();
         let notes = marks.iter().filter_map(|m| match &m.annotation.mark {
@@ -301,7 +318,10 @@ impl Output {
                 if at > 0 {
                     write!(file, "\n\n")?
                 }
-                let text = page.text()?.all().replace("\r\n", "\n").replace('\r', "\n");
+                let text = bands
+                    .text(page.text()?.all())
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
                 self.nonempty |= !text.trim().is_empty();
                 write!(file, "{text}")?;
                 for note in notes {
@@ -315,7 +335,7 @@ impl Output {
                 {
                     w.new_page()?
                 }
-                let mut blocks = blocks::reflow(page, id, opts.include_images)?;
+                let mut blocks = bands.wrap(blocks::reflow(page, id, opts.include_images)?);
                 blocks.extend(notes.map(|s| Block::Paragraph(s.to_owned())));
                 self.nonempty |= !blocks.is_empty();
                 for block in blocks {
@@ -363,6 +383,28 @@ impl Output {
     }
 }
 
+/// 页眉、正文和页脚分别进入语义导出。不能让页码参与段落、表格或标题识别，
+/// 更不能使用全局字符串替换（正文可能刚好包含相同文字）。
+#[derive(Default)]
+struct Bands([Vec<String>; 2]);
+impl Bands {
+    fn text(self, body: String) -> String {
+        let [head, foot] = self.0;
+        head.into_iter()
+            .chain([body])
+            .chain(foot)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn wrap(self, body: Vec<Block>) -> Vec<Block> {
+        let [head, foot] = self.0;
+        head.into_iter()
+            .map(Block::Paragraph)
+            .chain(body)
+            .chain(foot.into_iter().map(Block::Paragraph))
+            .collect()
+    }
+}
 /// 预览、旧导出与统一导出的外观必须一致。临时文档和子集字库活到消费完页面为止；
 /// PDFium 句柄绝不跨线程，向外只返回一带像素或语义块。
 fn with_page<'a, T>(
@@ -372,7 +414,9 @@ fn with_page<'a, T>(
     s: &EditSnapshot,
     i: usize,
     marks: &[&LocalMark],
-    consume: impl FnOnce(&PdfPage<'_>, PageId) -> Result<T>,
+    plan: header::Plan<'_>,
+    semantic: bool,
+    consume: impl FnOnce(&PdfPage<'_>, PageId, Bands) -> Result<T>,
 ) -> Result<T> {
     ensure!(i < s.pages.len(), "导出页码越界");
     let slot = &s.pages[i];
@@ -380,8 +424,44 @@ fn with_page<'a, T>(
     pages::check_asset(src)?;
     let changes = s.changes.get(&slot.id);
     let mirror = has_layer(s, slot)? || !marks.is_empty();
+    let mut bands = Bands::default();
+    let mut clean = false;
+    if semantic {
+        if let Some((rule, num)) = plan.content() {
+            for (at, t) in rule.slots.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+                bands.0[at / 3].push(rule.expand(t, num)?);
+            }
+        }
+        if matches!(plan.mode, HeaderFooter::Keep) {
+            // 仅阅读态的原件没有已解析规则。只在存在受管字时，才另开临时流去字。
+            let temporary;
+            let (source, at) = if let PageSource::Original { index } = src {
+                (doc, *index)
+            } else {
+                temporary = single(pdfium, path, s, slot)?;
+                (&temporary.0, temporary.1)
+            };
+            let page = source.pages().get(at.try_into()?)?;
+            let b = page.bindings();
+            for item in header::scan(b, b.get_handle_from_page(&page), true)? {
+                clean = true;
+                bands.0[item.stamp.slot / 3].push(item.text);
+            }
+        } else {
+            clean = true;
+        }
+    }
+    let plan = if clean {
+        header::Plan {
+            mode: &HeaderFooter::Clear,
+            ..plan
+        }
+    } else {
+        plan
+    };
     let temporary;
     let (doc, index) = if let PageSource::Original { index } = src
+        && matches!(plan.mode, HeaderFooter::Keep)
         && changes.is_none()
         && !mirror
         && slot.turn == Rotation::R0
@@ -401,11 +481,20 @@ fn with_page<'a, T>(
         );
     }
     let page = doc.pages().get(index.try_into()?)?;
-    let mut fonts = font::Fonts::new(b, raw, changes.into_iter());
-    if let Some(changes) = changes {
-        apply::apply(raw, &page, slot.id, changes, &mut fonts)?;
+    let mut fonts = font::Fonts::new(b, raw, changes.into_iter(), plan.chars()?);
+    if changes.is_some() || !matches!(plan.mode, HeaderFooter::Keep) {
+        apply::apply(
+            raw,
+            &page,
+            slot.id,
+            changes.unwrap_or(&PageChanges::default()),
+            slot.turn,
+            plan,
+            &mut fonts,
+        )?;
+    } else {
+        rotate(&page, slot.turn)?;
     }
-    rotate(&page, slot.turn)?;
     if mirror {
         save::replace_marks(
             b,
@@ -415,13 +504,15 @@ fn with_page<'a, T>(
         )?;
     }
 
-    let out = consume(&page, slot.id)?;
+    let out = consume(&page, slot.id, bands)?;
     pages::check_asset(src)?;
     Ok(out)
 }
 
 pub enum Request {
     Band(Region),
+    /// 语义导出附图专用：受管文字已作为段落输出，附图不能再叠一份。
+    BodyBand(Region),
     Text,
     Blocks(bool),
 }
@@ -445,11 +536,28 @@ pub(crate) fn read<'a>(
         .iter()
         .filter(|m| annotations && m.annotation.page == i)
         .collect();
-    with_page(pdfium, path, doc, s, i, &marks, |page, id| {
-        Ok(match req {
-            Request::Band(r) => Part::Pixels(renderer::region(page, r)?),
-            Request::Text => Part::Text(page.text()?.all()),
-            Request::Blocks(images) => Part::Blocks(blocks::reflow(page, id, images)?),
-        })
-    })
+    with_page(
+        pdfium,
+        path,
+        doc,
+        s,
+        i,
+        &marks,
+        header::Plan {
+            mode: &s.header_footer,
+            i,
+            n: s.pages.len(),
+            size: s.pages.get(i).context("导出页码越界")?.size(),
+        },
+        !matches!(req, Request::Band(_)),
+        |page, id, bands| {
+            Ok(match req {
+                Request::Band(r) | Request::BodyBand(r) => Part::Pixels(renderer::region(page, r)?),
+                Request::Text => Part::Text(bands.text(page.text()?.all())),
+                Request::Blocks(images) => {
+                    Part::Blocks(bands.wrap(blocks::reflow(page, id, images)?))
+                }
+            })
+        },
+    )
 }

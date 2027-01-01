@@ -450,7 +450,9 @@ fn micro_page(
                     .h(px(h))
                     .bg(key.1.background(t.canvas))
                     .shadow_sm()
-                    .when_some(cached, |d, image| d.child(img(image).size_full())),
+                    .when_some(cached, |d, image| d.child(img(image).size_full()))
+                    .relative()
+                    .children(pdf_edit::mini_header(id, page, cx)),
             ),
         )
 }

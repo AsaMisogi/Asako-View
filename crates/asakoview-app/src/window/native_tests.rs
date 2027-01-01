@@ -348,28 +348,34 @@ pub(crate) fn run(
     exercise: impl AsyncFnOnce(WindowHandle<WorkspaceWindow>, &mut gpui::AsyncApp) -> Result<()>
     + 'static,
 ) -> Result<()> {
+    run_with(gpui_platform::application(), exercise)
+}
+
+fn run_with(
+    application: gpui::Application,
+    exercise: impl AsyncFnOnce(WindowHandle<WorkspaceWindow>, &mut gpui::AsyncApp) -> Result<()>
+    + 'static,
+) -> Result<()> {
     let done = Rc::new(RefCell::new(None));
     let result = done.clone();
-    gpui_platform::application()
-        .with_assets(icons::Assets)
-        .run(move |cx| {
-            cx.set_global(AppState::new(true));
-            state(cx).config.reduce_motion = true;
-            let open = open_window(None, None, false, cx);
-            cx.spawn(async move |cx| {
-                *done.borrow_mut() = Some(async { exercise(open.await?, cx).await }.await);
-                // 必须在 STA 消息泵仍工作时释放控制器和可见窗口。否则 COM 退出期间的
-                // WM_ACTIVATE 还可能调用已经销毁线程局部缓存的 AccessKit。
-                cx.update(AppState::shutdown);
-                for window in cx.update(|cx| cx.windows()) {
-                    let _ = window.update(cx, |_, w, _| w.remove_window());
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-        });
+    application.with_assets(icons::Assets).run(move |cx| {
+        cx.set_global(AppState::new(true));
+        state(cx).config.reduce_motion = true;
+        let open = open_window(None, None, false, cx);
+        cx.spawn(async move |cx| {
+            *done.borrow_mut() = Some(async { exercise(open.await?, cx).await }.await);
+            // 必须在 STA 消息泵仍工作时释放控制器和可见窗口。否则 COM 退出期间的
+            // WM_ACTIVATE 还可能调用已经销毁线程局部缓存的 AccessKit。
+            cx.update(AppState::shutdown);
+            for window in cx.update(|cx| cx.windows()) {
+                let _ = window.update(cx, |_, w, _| w.remove_window());
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
     result.take().context("窗口回归未结束")?
 }

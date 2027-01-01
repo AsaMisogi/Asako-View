@@ -181,12 +181,10 @@ pub(super) fn arrange<'a>(
             );
         }
     }
-    let raw = b.get_handle_from_document(&doc);
+    check_edit(&doc)?;
     let split = selected.len() != s.pages.len() || selected.iter().copied().ne(0..s.pages.len());
     // SAFETY: 重排期间没有任何页句柄；删除从后往前，移动只向已定稿的前缀末尾插入。
     unsafe {
-        ensure!(b.FPDF_GetDocPermissions(raw) & 8 != 0, "文档禁止修改");
-        ensure!(b.FPDF_GetSignatureCount(raw) == 0, "不能修改已签名文档");
         // 拆分时另建容器，只导入指定的页，避免留下未选页面的目录、附件或隐藏引用。
         if split || keep.is_empty() {
             keep.clear();

@@ -345,6 +345,8 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
         let e = &pic(cx, id).editor;
         assert_eq!(e.panel, Panel::Properties);
         assert!(!e.collapsed);
+        // 选中对象导致的自动露出不能改掉刚才的手动收起记忆。
+        assert!(prefs(cx).pictures.editor_sidebar_folded);
         assert_eq!(e.doc().unwrap().selected(), Some(effect));
         v.param_change(id, Param::Block, 42., true, cx);
         v.param_change(id, Param::Alpha, 65., true, cx);
@@ -459,6 +461,11 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
     })?;
     ready(reader, cx).await?;
     reader.update(cx, |v, w, cx| {
+        assert!(!pic(cx, bid).editor.collapsed);
+        v.edit_action(bid, Action::Collapse, w, cx);
+        assert!(prefs(cx).pictures.batch_sidebar_folded);
+        v.edit_action(bid, Action::Collapse, w, cx);
+        assert!(!prefs(cx).pictures.batch_sidebar_folded);
         v.edit_action(bid, Action::Undo, w, cx);
         assert_eq!(pic(cx, id).editor.history.depth(), depth);
         assert_eq!(pic(cx, bid).editor.history.depth(), depth - 1);
@@ -500,6 +507,21 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
                 && e.stage.zoom == 1.
         );
         Ok::<_, anyhow::Error>(())
+    })??;
+    // 两种编辑器的开合状态分别通过磁盘配置初始化，不借用此前的活动 Editor。
+    reader.update(cx, |v, w, cx| -> Result<()> {
+        v.edit_action(id, Action::Page(Panel::Properties), w, cx);
+        v.edit_action(bid, Action::Collapse, w, cx);
+        let settings = tmp.path().join("侧栏.toml");
+        app(cx).config.save(&settings)?;
+        state(cx).config = AppConfig::load(&settings)?;
+        v.open_image_editor(EditRequest::Images(vec![path.clone()]), w, cx);
+        ensure!(!pic(cx, v.nav.reading().unwrap()).editor.collapsed);
+        let new = v
+            .open_image_editor(EditRequest::batch(vec![path.clone()]), w, cx)
+            .unwrap();
+        ensure!(pic(cx, new).editor.collapsed);
+        Ok(())
     })??;
     ensure!(asakoview_image::decode(&path)? == pixels);
     Ok(())

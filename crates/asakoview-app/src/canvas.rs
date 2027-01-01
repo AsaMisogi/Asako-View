@@ -3,6 +3,7 @@
 use super::*;
 use gpui::{BoxShadow, MouseDownEvent, ScrollDelta, ScrollEvent, TouchPhase, canvas, fill};
 use std::ops::Range;
+pub(crate) mod links;
 
 pub fn bounds(r: TextRect, origin: Point<Pixels>) -> Bounds<Pixels> {
     Bounds::from_corners(
@@ -463,7 +464,10 @@ impl DocumentSession {
     }
     /// 先二分定位行，再按两张真实纸面的半开矩形命中；装订缝及短页上下留白不可落笔。
     pub(crate) fn hit_page(&self, x: f64, y: f64) -> Option<usize> {
-        let v = &self.view;
+        self.hit_page_at(x, y, &self.view)
+    }
+    // 悬停使用屏幕上这一帧；鼠标按下冻结后，划词和墨迹再使用 self.view。
+    fn hit_page_at(&self, x: f64, y: f64, v: &ViewportState) -> Option<usize> {
         let pages = if self.paged.is_some() {
             self.pages(v)
         } else {
@@ -592,11 +596,17 @@ impl DocumentSession {
                 break;
             }
         }
+        // 左栏按实际 fit 和设备像素分档；右轨永远使用自己的小图，绝不继承左栏倍率。
+        keys.extend(self.thumb_range.clone().map(|i| {
+            (
+                self.thumb_metrics.key(self, i, variant),
+                Priority::Thumbnail,
+            )
+        }));
         keys.extend(
-            self.thumb_range
+            self.rail_range
                 .clone()
-                .chain(self.rail_range.clone())
-                .map(|page| (thumbnail(self, page, variant), Priority::Thumbnail)),
+                .map(|i| (thumbnail(self, i, variant), Priority::Thumbnail)),
         );
         keys
     }
@@ -937,7 +947,13 @@ fn paint(
 }
 
 impl WorkspaceWindow {
-    pub fn reader(&self, id: TabId, v: &ViewportState, cx: &Context<Self>) -> Div {
+    pub fn reader(
+        &self,
+        id: TabId,
+        v: &ViewportState,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
         if app(cx).notes.reopen.contains(&doc(cx, id).meta.id) {
             return div()
                 .flex()
@@ -945,9 +961,12 @@ impl WorkspaceWindow {
                 .h_full()
                 .items_center()
                 .justify_center()
-                .child(tr("PDF 已写入，请关闭后重新打开"));
+                .child(tr("PDF 已写入，请关闭后重新打开"))
+                .id(("paper-reopen", id));
         }
         let display = v.clone();
+        let links = self.links_enabled(id, cx);
+        let pointer = self.link_point(id, cx);
         let progress = doc(cx, id).capabilities().paginated
             && !self.clean
             && !self.frame.bare
@@ -979,13 +998,18 @@ impl WorkspaceWindow {
         } else {
             CursorStyle::IBeam
         };
-        div()
+        let accessible = a11y::Frame::new(self, id, w, cx);
+        let body = div()
             .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
             .cursor(cursor)
+            .when(links, |d| {
+                d.on_mouse_move(cx.listener(move |this, e, _, cx| this.move_link(id, e, cx)))
+                    .on_mouse_exit(cx.listener(move |this, _, _, cx| this.leave_link(id, cx)))
+            })
             .when(
                 self.nav.reading() == Some(id) && self.editing_pdf(cx).is_some(),
                 |d| d.on_mouse_move(cx.listener(Self::pdf_hover)),
@@ -1000,7 +1024,14 @@ impl WorkspaceWindow {
                     // GPUI 先完成全窗 prepaint；第一栏 paint 时其余栏需求已经齐全。
                     {
                         let eye = display.clone();
-                        move |_, w, cx| {
+                        let accessible = accessible.clone();
+                        move |bounds, w, cx| {
+                            if links {
+                                links::prepare(id, &eye, pointer, cx);
+                            }
+                            if let Some(frame) = accessible {
+                                frame.paper(&eye, bounds, w, cx);
+                            }
                             let variant = PaperKey::page(doc(cx, id), window_prefs(w, cx), cx);
                             let s = edit(cx, id);
                             let target = s.view.zoom();
@@ -1042,14 +1073,24 @@ impl WorkspaceWindow {
                 )
                 .size_full(),
             )
-            .children(self.note_pins(id, v, cx))
+            .when(links, |d| d.children(self.link_overlay(id, v, cx)))
+            .children(self.note_pins(id, v, cx));
+        a11y::container(body, id, accessible, cx)
     }
     pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
+        if let Some(id) = self.nav.reading() {
+            return self.paper_local(id, p, cx);
+        }
         (
             (f32::from(p.x) - self.active_left() - self.chrome.drawer_width()) as f64,
-            (f32::from(p.y)
-                - self.active_top(cx)
-                - self.nav.reading().map_or(0., |id| self.deck_top(id, cx))) as f64,
+            (f32::from(p.y) - self.active_top(cx)) as f64,
+        )
+    }
+    // 移入非活动栏时不能借用活动栏的原点；PPT 顶部警告条同样占用实际高度。
+    fn paper_local(&self, id: TabId, p: Point<Pixels>, cx: &App) -> (f64, f64) {
+        (
+            (f32::from(p.x) - self.pane_left(id) - self.chrome.drawer_width()) as f64,
+            (f32::from(p.y) - self.pane_top(id, cx) - self.deck_top(id, cx)) as f64,
         )
     }
     fn pinch(&mut self, e: &gpui::PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1145,6 +1186,7 @@ impl WorkspaceWindow {
             return;
         }
         let Some(id) = self.nav.reading() else { return };
+        self.press_link(id, e, cx);
         self.modal = Modal::None;
         self.drag = None;
         if e.button == MouseButton::Left
@@ -1201,7 +1243,7 @@ impl WorkspaceWindow {
         s.selection.clicks = e.click_count;
         if e.click_count >= 2 {
             s.selection.end = Some((x, y));
-            resolve_text(id, page, cx);
+            links::text(id, page, true, cx);
         } else {
             self.drag = Some(Drag::Select(e.position));
         }
@@ -1221,7 +1263,7 @@ impl WorkspaceWindow {
         let p = relative(&s.layout, page, &s.view);
         s.selection.end = Some(((x - p.x) / s.view.zoom(), (y - p.y) / s.view.zoom()));
         if first {
-            resolve_text(id, page, cx)
+            links::text(id, page, true, cx)
         } else {
             s.select()
         }
@@ -1229,32 +1271,6 @@ impl WorkspaceWindow {
 }
 fn drag_started(a: Point<Pixels>, b: Point<Pixels>) -> bool {
     f32::from(b.x - a.x).hypot(f32::from(b.y - a.y)) >= 5.
-}
-/// 单击不发起文字层提取。异步回包只解析仍然有效的手势，松手后也可完成慢页划词。
-fn resolve_text(id: TabId, page: usize, cx: &mut App) {
-    let s = edit(cx, id);
-    if s.selection.text.as_ref().is_some_and(|a| a.0 == page) {
-        s.select();
-        return;
-    }
-    let book = s.meta.id;
-    let rx = app(cx).engine.as_ref().unwrap().page_text(book, page);
-    cx.spawn(async move |cx| {
-        if let Ok(Ok(text)) = rx.recv().await {
-            cx.update(|cx| {
-                if let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut)
-                    && s.selection.start.is_some_and(|p| p.0 == page)
-                    && s.selection.end.is_some()
-                {
-                    s.selection.text = Some((page, text));
-                    s.select();
-                    let owner = s.owner;
-                    cx.notify(owner);
-                }
-            });
-        }
-    })
-    .detach();
 }
 
 fn nearest(
@@ -1356,10 +1372,10 @@ impl DocumentSession {
             self.selection.clear();
             return;
         }
-        let range = if sel.clicks >= 2 {
-            text_unit(text, a, sel.clicks >= 3)
+        let (range, reversed) = if sel.clicks >= 2 {
+            (text_unit(text, a, sel.clicks >= 3), false)
         } else if let Some((b, _)) = hit(ex, ey) {
-            a.min(b)..a.max(b) + 1
+            (a.min(b)..a.max(b) + 1, a > b)
         } else {
             return;
         };
@@ -1367,6 +1383,7 @@ impl DocumentSession {
             self.selection.lines = text.ribbons(range.clone());
             self.selection.range = range;
         }
+        self.selection.reversed = reversed;
     }
 }
 
@@ -1534,7 +1551,7 @@ mod tests {
                 })
                 .collect(),
         };
-        s.selection.text = Some((0, text));
+        s.selection.text = Some((0, text.into()));
         s.selection.start = Some((0, 10., 60.));
         s.selection.end = Some((90., 60.));
         s.select();

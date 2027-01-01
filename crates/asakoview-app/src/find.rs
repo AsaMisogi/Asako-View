@@ -855,51 +855,7 @@ impl WorkspaceWindow {
                 .h_full();
                 // 虚拟列表有自己的滚动状态。轨道与设置复用同一映射，单击定位、
                 // 按住滑块保持原抓取点，滚动列表绝不影响身旁的文档缩略图。
-                let h = p.scroll.0.borrow().base_handle.clone();
-                let dragging = matches!(self.drag, Some(Drag::FindScroll(..)));
-                let rail = div()
-                    .flex_none()
-                    .w(px(13.))
-                    .h_full()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                            let Some(pane) = tab(cx, id).find() else {
-                                return;
-                            };
-                            // 刚点过结果时，GPUI 的自动定位可能还在等下一帧。
-                            // 用户已主动抓住滚动条，则不能被尚未执行的定位拉回去。
-                            pane.scroll.0.borrow_mut().deferred_scroll_to_item = None;
-                            let h = pane.scroll.0.borrow().base_handle.clone();
-                            if let Some(track) = Track::measure(&h) {
-                                let offset = track.grab(f32::from(e.position.y - h.bounds().top()));
-                                this.drag = Some(Drag::FindScroll(id, offset));
-                                Track::drag(&h, e.position, offset);
-                                cx.notify();
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-                    .child(
-                        gpui::canvas(
-                            |_, _, _| (),
-                            move |b, _, w, _| {
-                                if let Some(track) = Track::measure(&h) {
-                                    let rect = Bounds::new(
-                                        b.origin + point(px(2.), px(track.top)),
-                                        size(px(7.), px(track.thumb)),
-                                    );
-                                    let color = if dragging {
-                                        t.accent
-                                    } else {
-                                        mix(t.line, t.muted, 0.58)
-                                    };
-                                    w.paint_quad(gpui::fill(rect, color).corner_radii(px(3.5)));
-                                }
-                            },
-                        )
-                        .size_full(),
-                    );
+                let rail = self.list_track(&p.scroll, id, true, cx);
                 panel = panel.child(row().flex_1().min_h_0().w_full().child(results).child(rail));
             }
         }

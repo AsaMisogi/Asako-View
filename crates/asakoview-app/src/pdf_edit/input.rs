@@ -88,7 +88,7 @@ fn insertion(line: &gpui::ShapedLine, x: Pixels) -> usize {
     })
 }
 
-fn shape_text(
+pub(super) fn shape_text(
     text: &str,
     style: &PdfTextStyle,
     z: f64,
@@ -1111,6 +1111,14 @@ pub fn paint(tab: TabId, v: &ViewportState, area: Bounds<Pixels>, w: &mut Window
     let Some(e) = app(cx).notes.edits.get(&s.meta.id) else {
         return;
     };
+    if s.header_preview.is_some() || e.snapshot.header_footer.rule().is_some() {
+        for i in s.pages(v) {
+            let r = canvas::relative(&doc(cx, tab).layout, i, v);
+            header::paint(tab, i, canvas::bounds(r, area.origin), w, cx);
+        }
+    }
+    let s = doc(cx, tab);
+    let e = session(cx, s.meta.id);
     let z = v.zoom();
     // 输入端点随拥有者窗口注册，不能依赖活动页刚好在可见区域。否则滚动到页外时，
     // 键盘虽然放行，系统却找不到接收者。菜单/导出框接管焦点时只保留它自己的端点。

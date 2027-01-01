@@ -86,7 +86,7 @@ fn reading_pdf_escape() -> Result<()> {
             v.insert_column(paper, 1, false, w, cx);
             v.focus_pane(paper, w, cx);
             let sel = &mut edit(cx, paper).selection;
-            sel.text = Some((0, text));
+            sel.text = Some((0, text.into()));
             sel.range = 0..2;
             home
         })?;
@@ -166,7 +166,7 @@ fn pdf_copy_keeps_annotation_selection() -> Result<()> {
             ensure!(!lines.is_empty());
             reader.update(cx, |v, w, cx| {
                 let sel = &mut edit(cx, id).selection;
-                sel.text = Some((0, text.clone()));
+                sel.text = Some((0, text.clone().into()));
                 sel.range = range.clone();
                 sel.lines = lines.clone();
                 v.toast = None;
@@ -208,12 +208,52 @@ fn pdf_copy_keeps_annotation_selection() -> Result<()> {
             })??;
         }
 
+        // 按实绘矩形验证顺序：左组、上一页、跳页、下一页、留白、查找、右轨、收起。
+        use crate::book_position::{Probe, clear_probes, test_bounds};
+        reader.update(cx, |_, w, _| w.resize(gpui::size(px(1390.), px(748.))))?;
+        handle.update(cx, |_, w, cx| {
+            clear_probes();
+            draw(w, cx);
+        })?;
+        let rects = [
+            Probe::Side,
+            Probe::Left,
+            Probe::Jump,
+            Probe::Right,
+            Probe::Search,
+            Probe::Rail,
+            Probe::Fold,
+        ]
+        .map(test_bounds)
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            rects.windows(2).all(|b| b[0].right() <= b[1].left()),
+            "顶栏位置 {rects:?}"
+        );
+        ensure!(
+            rects[4].left() - rects[3].right() > px(40.),
+            "疑似没有将页码移至弹性空白之前 {rects:?}"
+        );
+        ensure!(rects[6].left() - rects[5].right() < px(12.));
+        // 隐藏收起键不吞掉底栏锁；左箭头在封面不可点击。
+        handle.update(cx, |_, w, cx| {
+            crate::state(cx).config.show_hud_collapse_button = false;
+            click(w, cx, rects[1].center());
+            clear_probes();
+            hover(w, cx, point(px(550.), w.viewport_size().height - px(2.)));
+            draw(w, cx);
+        })?;
+        ensure!(test_bounds(Probe::ReaderFold).is_err() && test_bounds(Probe::Lock).is_ok());
+        ensure!(reader.update(cx, |v, _, cx| v.modal == Modal::None
+            && doc(cx, id).current() == 0)?);
+        cx.update(|cx| state(cx).config.show_hud_collapse_button = true);
         // 真实点击两端热区、锁和顶栏，校验关闭开关时编辑器连同内容迁移到浮层。
         let area = reader.update(cx, |v, _, _| v.chrome.content.bounds())?;
         handle.update(cx, |_, w, cx| -> Result<()> {
             hover(w, cx, point(area.right() - px(2.), area.bottom() - px(4.)));
             draw(w, cx);
-            click(w, cx, test_button(4)?);
+            click(w, cx, test_button(Probe::Lock)?);
             hover(w, cx, area.center());
             draw(w, cx);
             Ok(())
@@ -233,7 +273,7 @@ fn pdf_copy_keeps_annotation_selection() -> Result<()> {
         handle.update(cx, |_, w, cx| -> Result<()> {
             shortcut(w, cx, "escape");
             draw(w, cx);
-            click(w, cx, test_button(3)?);
+            click(w, cx, test_button(Probe::Jump)?);
             draw(w, cx);
             Ok(())
         })??;
@@ -281,7 +321,7 @@ fn pdf_copy_keeps_annotation_selection() -> Result<()> {
         let wheel = |cx: &mut gpui::AsyncApp| -> Result<()> {
             handle.update(cx, |_, w, cx| -> Result<()> {
                 draw(w, cx);
-                let position = test_button(3)?;
+                let position = test_button(Probe::Jump)?;
                 hover(w, cx, position);
                 w.dispatch_event(
                     PlatformInput::Scroll(ScrollEvent {
@@ -312,6 +352,24 @@ fn pdf_copy_keeps_annotation_selection() -> Result<()> {
             "双页滚轮后实际读数：{}",
             label(cx)?
         );
+        // 跨页 RTL 左箭头是下一组，右箭头回到原组，不能误激活页码输入。
+        reader.update(cx, |v, w, cx| {
+            v.act(Cmd::Order(crate::SpreadOrder::RightToLeft), w, cx)
+        })?;
+        for (key, text) in [(Probe::Left, "6–7 / 8"), (Probe::Right, "4–5 / 8")] {
+            handle.update(cx, |_, w, cx| -> Result<()> {
+                draw(w, cx);
+                click(w, cx, test_button(key)?);
+                draw(w, cx);
+                Ok(())
+            })??;
+            settle(cx).await?;
+            ensure!(
+                reader.update(cx, |v, _, _| v.modal == Modal::None)? && label(cx)? == text,
+                "RTL {}",
+                label(cx)?
+            );
+        }
         reader.update(cx, |v, w, cx| v.act(Cmd::Mode, w, cx))?;
         handle.update(cx, |_, w, cx| draw(w, cx))?;
         let before = cx.update(|cx| doc(cx, id).source.current());
@@ -324,6 +382,37 @@ fn pdf_copy_keeps_annotation_selection() -> Result<()> {
             "提取文字应仅前进一个源页且保留固定底栏"
         );
         ensure!(label(cx)? == format!("{} / 8", before + 2));
+        // 跳到短末页后列表可能向上补齐；手动滚走时又必须恢复真实首行读数。
+        reader.update(cx, |v, w, cx| v.act(Cmd::End, w, cx))?;
+        handle.update(cx, |_, w, cx| {
+            draw(w, cx);
+            draw(w, cx);
+        })?;
+        ensure!(label(cx)? == "8 / 8", "提取末页 {}", label(cx)?);
+        cx.update(|cx| {
+            crate::tab_mut(cx, id)
+                .manual_scroll()
+                .unwrap()
+                .list
+                .scroll_by(px(-10000.))
+        });
+        handle.update(cx, |_, w, cx| {
+            draw(w, cx);
+            draw(w, cx);
+        })?;
+        // 虚拟列表未测完的条目不能靠一个固定像素数预测；直接和真实首行核对。
+        let (top, destination) = cx.update(|cx| {
+            let source = &doc(cx, id).source;
+            (
+                source.flow.list.logical_scroll_top().item_ix,
+                source.destination,
+            )
+        });
+        ensure!(
+            top < 7 && destination.is_none() && label(cx)? == format!("{} / 8", top + 1),
+            "末页滚离：首行 {top}，目标 {destination:?}，读数 {}",
+            label(cx)?
+        );
         reader.update(cx, |v, w, cx| v.act(Cmd::Mode, w, cx))?;
         handle.update(cx, |_, w, cx| {
             draw(w, cx);
@@ -1274,4 +1363,193 @@ fn paper_screen_never_enters_export_or_print() -> Result<()> {
         engine.close(id).recv_blocking()??;
     }
     Ok(())
+}
+
+/// 生产入口创建并重新打开 PPTX、CBZ 和 PDF，验证同一翻页外观不等于共用底栏锁。
+#[cfg(windows)]
+#[test]
+#[ignore = "Windows GPUI + PDFium：PPT 双模式、分页书、跨窗口持久化"]
+fn toolbar_paged_roundtrip() -> Result<()> {
+    use crate::{
+        Cmd, Modal, PageLayoutMode, app,
+        book_position::{Probe, test_button},
+        doc, open_window, state, tab,
+        test_input::{click, draw},
+    };
+    use std::{
+        io::Write as _,
+        time::{Duration, Instant},
+    };
+    crate::window::native_tests::run(async |first, cx| {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let settings = dir.join("settings.toml");
+        let slides = output(
+            flow(MD, RichViewKind::Markdown),
+            &options(Slides),
+            dir,
+            "讲稿",
+        )?;
+        let pdf = output(flow(MD, RichViewKind::Markdown), &options(Pdf), dir, "书页")?;
+        let cbz = dir.join("画册.cbz");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&cbz)?);
+        for page in 1..=4 {
+            let mut jpg = std::io::Cursor::new(vec![]);
+            image::RgbImage::from_pixel(300, 400, image::Rgb([50, 120, 140 + page]))
+                .write_to(&mut jpg, image::ImageFormat::Jpeg)?;
+            zip.start_file(
+                format!("{page}.jpg"),
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            zip.write_all(jpg.get_ref())?;
+        }
+        zip.finish()?;
+        cx.update(|cx| {
+            state(cx).data_dir = Some(dir.to_path_buf());
+            state(cx).config.restore_reading_position = false;
+        });
+        let mut reader = first;
+        for restart in [false, true] {
+            if restart {
+                cx.update(|cx| -> Result<()> {
+                    app(cx).config.save(&settings)?;
+                    state(cx).config = crate::AppConfig::load(&settings)?;
+                    Ok(())
+                })?;
+                reader = cx.update(|cx| open_window(None, None, false, cx)).await?;
+            }
+            for path in [&slides, &cbz, &pdf] {
+                let handle = reader.update(cx, |v, w, cx| {
+                    crate::tray::reveal(w);
+                    v.load_tabs(vec![path.clone()], None, w, cx);
+                    w.window_handle()
+                })?;
+                let start = Instant::now();
+                while reader.update(cx, |v, _, _| v.loading > 0)? {
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(18),
+                        "打开 {path:?} 超时"
+                    );
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+                let id = reader.update(cx, |v, _, cx| -> Result<_> {
+                    let id = v
+                        .nav
+                        .reading()
+                        .with_context(|| format!("{path:?} {:?}", v.message))?;
+                    ensure!(
+                        tab(cx, id).path().as_ref() == Some(path),
+                        "打开 {path:?} {:?}",
+                        v.message
+                    );
+                    Ok(id)
+                })??;
+                let paint = |cx: &mut gpui::AsyncApp| {
+                    handle.update(cx, |_, w, cx| {
+                        draw(w, cx);
+                        draw(w, cx);
+                    })
+                };
+                let tap = |cx: &mut gpui::AsyncApp, key| -> Result<()> {
+                    let at = test_button(key)?;
+                    handle.update(cx, |_, w, cx| {
+                        click(w, cx, at);
+                        draw(w, cx);
+                    })?;
+                    Ok(())
+                };
+                paint(cx)?;
+                ensure!(reader.update(cx, |v, w, cx| {
+                    v.toolbar_page(w.viewport_size().width.into(), cx).is_some()
+                })?);
+                if path == &slides {
+                    ensure!(reader.update(cx, |v, _, cx| {
+                        tab(cx, id).reader_pin(v.preferences(cx)).is_none()
+                            && !v.hud_folded(id)
+                            && (v.deck_bottom(id, cx) > 80.) == restart
+                    })?);
+                    tap(cx, Probe::Speaker)?;
+                    ensure!(
+                        reader.update(cx, |v, _, cx| v.preferences(cx).presentation_notes_open
+                            != restart)?
+                    );
+                    tap(cx, Probe::Right)?;
+                    ensure!(reader.update(cx, |v, _, cx| doc(cx, id).current() == 1
+                        && v.modal == Modal::None)?);
+                    reader.update(cx, |v, w, cx| v.act(Cmd::Mode, w, cx))?;
+                    paint(cx)?;
+                    let before = cx.update(|cx| doc(cx, id).source.current());
+                    tap(
+                        cx,
+                        if before == 0 {
+                            Probe::Right
+                        } else {
+                            Probe::Left
+                        },
+                    )?;
+                    paint(cx)?;
+                    ensure!(
+                        reader.update(cx, |v, _, cx| doc(cx, id).source.active
+                            && doc(cx, id).source.current() != before
+                            && v.modal == Modal::None
+                            && v.preferences(cx).presentation_notes_open != restart)?,
+                        "PPT 源页未单步翻页：{before} → {:?}",
+                        reader.update(cx, |v, _, cx| {
+                            let s = &doc(cx, id).source;
+                            (
+                                v.modal,
+                                s.active,
+                                s.current(),
+                                s.destination,
+                                s.flow.list.logical_scroll_top().item_ix,
+                            )
+                        })?
+                    );
+                    // 再向反方向走回原页，即使两页全在视口内也不能卡在第 1 页。
+                    tap(
+                        cx,
+                        if before == 0 {
+                            Probe::Left
+                        } else {
+                            Probe::Right
+                        },
+                    )?;
+                    paint(cx)?;
+                    ensure!(cx.update(|cx| doc(cx, id).source.current() == before));
+                } else {
+                    let is_book = path == &cbz;
+                    ensure!(reader.update(cx, |v, _, cx| {
+                        v.hud_folded(id) == restart
+                            && tab(cx, id)
+                                .reader_pin(v.preferences(cx))
+                                .is_some_and(|(k, _)| {
+                                    k == if is_book {
+                                        "ebook_hud_pinned"
+                                    } else {
+                                        "pdf_hud_pinned"
+                                    }
+                                })
+                    })?);
+                    if !restart {
+                        reader.update(cx, |v, w, cx| v.act(Cmd::DismissHud, w, cx))?;
+                        ensure!(reader.update(cx, |v, _, cx| v.hud_folded(id)
+                            && v.preferences(cx).ebook_hud_folded
+                            && v.preferences(cx).pdf_hud_folded != is_book)?);
+                    }
+                    if is_book {
+                        reader.update(cx, |v, w, cx| {
+                            v.act(Cmd::Layout(PageLayoutMode::Double), w, cx)
+                        })?;
+                        paint(cx)?;
+                        tap(cx, Probe::Right)?;
+                        ensure!(reader.update(cx, |v, _, cx| doc(cx, id).current() == 1
+                            && v.modal == Modal::None)?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
 }

@@ -148,8 +148,11 @@ impl Drop for Search {
 #[derive(Default)]
 pub struct Selection {
     pub lines: Vec<TextRect>,
-    pub text: Option<(usize, PageText)>,
+    /// 目录识别与划词共享同一份只读字框，拖选无需重新提取。
+    pub text: Option<(usize, Arc<PageText>)>,
     pub range: std::ops::Range<usize>,
+    /// range 始终升序；另记活动端，不能用旋转后的屏幕横坐标猜拖选方向。
+    pub reversed: bool,
     pub start: Option<(usize, f64, f64)>,
     pub end: Option<(f64, f64)>,
     pub clicks: usize,
@@ -160,6 +163,7 @@ impl Selection {
         self.start = None;
         self.end = None;
         self.range = 0..0;
+        self.reversed = false;
         self.lines.clear();
     }
 }
@@ -242,6 +246,9 @@ pub struct DocumentSession {
     pub fitted: Option<bool>,
     pub dimensions: (f64, f64, f64),
     pub content_gen: ViewportClock,
+    pub(crate) links: canvas::links::Cache,
+    pub header_preview: Option<Arc<asakoview_core::pdf_edit::HeaderFooterSpec>>,
+    pub thumb_metrics: sidebar::Metrics,
     pub thumb_range: std::ops::Range<usize>,
     pub rail_range: std::ops::Range<usize>,
     // wanted 是本帧需求并集；issued 只含排队、光栅化、转换中尚未交还的键。
@@ -296,6 +303,11 @@ impl DocumentSession {
     }
     pub fn invalidate_content(&mut self) {
         self.content_gen.advance();
+        self.links = Default::default();
+        // 编辑写回可能复用原 DocumentId；不能把旧字框再交给新版目录识别。
+        if self.selection.range.is_empty() {
+            self.selection.text = None;
+        }
         self.issued.clear();
         self.failures.clear();
         self.plan.clear();
@@ -338,11 +350,14 @@ impl DocumentSession {
             fitted: None,
             dimensions: (0., 0., 0.),
             content_gen: Default::default(),
+            links: Default::default(),
             plan: Vec::new(),
             base_edges: Default::default(),
             raster_target: Default::default(),
             wanted: Default::default(),
             failures: Default::default(),
+            header_preview: None,
+            thumb_metrics: Default::default(),
             thumb_range: 0..0,
             rail_range: 0..0,
             issued: Default::default(),
@@ -1073,6 +1088,7 @@ impl AppState {
         let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
         s.visible = false;
         s.clear_demand();
+        s.links = Default::default();
         if s.search.pending {
             s.reset_search();
         }
@@ -1307,7 +1323,15 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
         .notes
         .edits
         .get(&key.0.document)
-        .and_then(|e| e.render(engine, &mut physical))
+        .and_then(|e| {
+            e.render(
+                engine,
+                &mut physical,
+                priority,
+                generation.clone(),
+                ticket.clone(),
+            )
+        })
         .unwrap_or_else(|| {
             engine.render_tracked(physical, priority, generation.clone(), ticket.clone())
         });

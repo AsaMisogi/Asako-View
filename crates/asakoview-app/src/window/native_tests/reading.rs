@@ -38,7 +38,7 @@ pub(super) fn move_to(reader: Reader, cx: &mut Async, at: Point<Pixels>) -> Resu
             draw(w, cx);
         })
 }
-fn drag(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
+pub(super) fn drag(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
     w.dispatch_event(
         gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
             position,
@@ -49,10 +49,11 @@ fn drag(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
     );
 }
 pub(super) fn fold_top(reader: Reader, cx: &mut Async) -> Result<()> {
-    let b = reader
-        .update(cx, |v, _, _| v.chrome.toolbar)?
-        .context("没有工具栏")?;
-    tap(reader, cx, point(px(b.w - 23.), px(b.y + 21.)))?;
+    tap(
+        reader,
+        cx,
+        book_position::test_button(book_position::Probe::Fold)?,
+    )?;
     ensure!(
         reader.update(cx, |v, _, cx| v.toolbar_folded
             && v.chrome.toolbar.is_none()
@@ -453,6 +454,18 @@ fn reading_book_folds() -> Result<()> {
             && v.nav.tabs == [b]
             && v.nav.reading() == Some(b)
             && !app(cx).sessions.contains_key(&a))?);
+        // 再开同一本书，只在首次挂入时读取磁盘重载后的底栏偏好。
+        reader.update(cx, |v, _, cx| -> Result<()> {
+            ensure!(!v.preferences(cx).ebook_hud_folded);
+            v.fold_reader(cx);
+            let path = tmp.path().join("settings.toml");
+            state(cx).config.save(&path)?;
+            state(cx).config = AppConfig::load(&path)?;
+            Ok(())
+        })??;
+        let c = open(cx)?;
+        ensure!(reader.update(cx, |v, _, cx| v.hud_folded(c)
+            && v.preferences(cx).ebook_hud_folded)?);
         Ok(())
     })
 }
@@ -800,7 +813,7 @@ fn markdown_writing_chrome() -> Result<()> {
         tap(
             reader,
             cx,
-            point(view.right() - px(25.), view.top() - px(17.)),
+            book_position::test_button(book_position::Probe::FormatFold)?,
         )?;
         let folded = viewport(cx);
         ensure!(
@@ -825,8 +838,11 @@ fn markdown_writing_chrome() -> Result<()> {
         key(reader, cx, "ctrl-z")?;
         paint(cx)?;
         ensure!(viewport(cx) == folded && !file.borrow().is_dirty());
-        let bar = chrome.toolbar.context("主栏")?.bounds();
-        tap(reader, cx, point(bar.right() - px(86.), bar.center().y))?;
+        tap(
+            reader,
+            cx,
+            book_position::test_button(book_position::Probe::FormatOpen)?,
+        )?;
         ensure!(viewport(cx) == view, "主栏恢复格式条");
         key(reader, cx, "f11")?;
         paint(cx)?;
@@ -852,16 +868,19 @@ fn markdown_writing_chrome() -> Result<()> {
         })
         .await?;
         paint(cx)?;
-        let view = viewport(cx);
         // 主栏也单独收起时，点击靠右的正文把手，不借用主栏中央热区。
         tap(
             reader,
             cx,
-            point(view.right() - px(25.), view.top() - px(17.)),
+            book_position::test_button(book_position::Probe::FormatFold)?,
         )?;
         fold_top(reader, cx)?;
         let b = viewport(cx);
-        tap(reader, cx, point(b.right() - px(44.), b.top() + px(16.)))?;
+        tap(
+            reader,
+            cx,
+            book_position::test_button(book_position::Probe::FormatOpen)?,
+        )?;
         ensure!(viewport(cx).top() == b.top() + px(34.));
         reader.update(cx, |v, _, cx| {
             v.toolbar_folded = false;
@@ -918,6 +937,323 @@ fn markdown_writing_chrome() -> Result<()> {
         tap(reader, cx, bold)?;
         ensure!(reader.update(cx, |v, _, _| v.nav.reading() == Some(id))? && viewport(cx) == first);
         ensure!(file.borrow().buf.text().contains("**雨后**"));
+        Ok(())
+    })
+}
+
+/// 通过生产序列化重建配置，再建另一扇 GPUI 窗口。原来的两个同文件视图仍在，
+/// 这样既能看首帧，也能检查新窗口的选择有没有反向改动旧签。
+#[test]
+#[ignore = "Windows GPUI：重启初值、按钮独立性、同文分栏和右键展开"]
+fn panel_memory_roundtrip() -> Result<()> {
+    use book_position::{Probe::*, clear_probes, test_button};
+    run(async |reader, cx| {
+        let dir = tempfile::tempdir()?;
+        let settings = dir.path().join("settings.toml");
+        let path = dir.path().join("书签.md");
+        std::fs::write(&path, "# 书签\n\n河岸的第一片叶子。")?;
+        let file = Rc::new(RefCell::new(TextFile::load(Some(path))?));
+        let (a, b, handle) = reader.update(cx, |v, w, cx| {
+            v.add_text(file.clone(), true, false, None, w, cx);
+            let a = v.nav.reading().unwrap();
+            v.add_text(file.clone(), true, false, None, w, cx);
+            (a, v.nav.reading().unwrap(), w.window_handle())
+        })?;
+        show(reader, cx).await?;
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        tap(reader, cx, test_button(FormatFold)?)?;
+        ensure!(
+            reader.update(cx, |v, _, cx| !tab(cx, a).text().unwrap().format_folded
+                && tab(cx, b).text().unwrap().format_folded
+                && v.preferences(cx).markdown_format_folded
+                && v.toolbar_page(1100., cx).is_none())?
+        );
+        ensure!(
+            test_button(FormatOpen)?.x < test_button(Rail)?.x
+                && test_button(Rail)?.x < test_button(Fold)?.x
+        );
+        reader.update(cx, |v, w, cx| v.act(Cmd::Tree, w, cx))?;
+        fold_top(reader, cx)?;
+        reader.update(cx, |v, _, cx| -> Result<()> {
+            let a = state(cx);
+            a.config.restore_reading_position = false;
+            a.config.keep_open_files = false;
+            Preference::ToolbarCollapseButton.apply(a, None)?;
+            ensure!(a.config.show_hud_collapse_button);
+            a.config.save(&settings)?;
+            a.config = AppConfig::load(&settings)?;
+            ensure!(
+                v.toolbar_folded && v.side && a.config.sidebar_panel == config::SidebarPanel::Files
+            );
+            Ok(())
+        })??;
+        let new = cx.update(|cx| open_window(None, None, false, cx)).await?;
+        let (id, handle) = new.update(cx, |v, w, cx| {
+            v.add_text(file.clone(), true, false, None, w, cx);
+            (v.nav.reading().unwrap(), w.window_handle())
+        })?;
+        clear_probes();
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        ensure!(
+            new.update(cx, |v, _, cx| v.toolbar_progress(false, cx) == 0.
+                && v.chrome.toolbar.is_none()
+                && v.chrome.reader.top == 0.
+                && tab(cx, id).text().unwrap().format_open.value() == 0.
+                && v.side
+                && v.drawer == tree::DRAWER)?,
+            "重载后首帧露出了已收起的栏"
+        );
+        // 关闭收起按钮不影响正文里的格式恢复键。Hidden 再切回默认也不能自动展开。
+        tap(new, cx, test_button(FormatOpen)?)?;
+        new.update(cx, |v, w, cx| v.act(Cmd::Toolbar(BarPolicy::Hidden), w, cx))?;
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        ensure!(new.update(cx, |v, _, cx| v.toolbar_folded
+            && v.preferences(cx).toolbar_folded
+            && !v.preferences(cx).markdown_format_folded
+            && v.chrome.reader.top == 34.)?);
+        new.update(cx, |v, w, cx| {
+            v.act(Cmd::Toolbar(BarPolicy::Default), w, cx);
+            v.act(Cmd::Toolbar(BarPolicy::Default), w, cx);
+        })?;
+        clear_probes();
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        ensure!(
+            test_button(Fold).is_err()
+                && test_button(FormatFold).is_err()
+                && test_button(Rail).is_ok()
+        );
+        ensure!(reader.update(cx, |v, _, cx| v.toolbar_folded
+            && tab(cx, b).text().unwrap().format_folded
+            && !v.preferences(cx).toolbar_folded)?);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Windows GPUI：图集顶栏、RTL、循环、滚轮和经典底栏恢复"]
+fn toolbar_gallery_navigation() -> Result<()> {
+    use book_position::{Probe::*, clear_probes, test_button};
+    use gpui::{PlatformInput, ScrollDelta, ScrollEvent};
+    run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let mut files = vec![];
+        for i in 0..5 {
+            let path = tmp.path().join(format!("{i}.png"));
+            image::RgbaImage::from_pixel(240, 360, image::Rgba([40, 112, 144 + i, 255]))
+                .save(&path)?;
+            files.push(path.to_string_lossy().into_owned());
+        }
+        let handle = reader.update(cx, |v, w, cx| -> Result<_> {
+            v.open_gallery(files[..1].to_vec(), 1, w, cx)?;
+            Ok(w.window_handle())
+        })??;
+        show(reader, cx).await?;
+        let paint = |cx: &mut Async| {
+            handle.update(cx, |_, w, cx| {
+                clear_probes();
+                draw(w, cx);
+            })
+        };
+        paint(cx)?;
+        let label = |cx: &mut Async| {
+            reader.update(cx, |v, w, cx| {
+                v.toolbar_page(w.viewport_size().width.into(), cx)
+                    .map(|p| p.label())
+                    .unwrap_or_default()
+            })
+        };
+        ensure!(label(cx)? == "1 / 1");
+        for key in [Left, Right] {
+            tap(reader, cx, test_button(key)?)?;
+            ensure!(reader.update(cx, |v, _, cx| v.modal == Modal::None
+                && !v.toolbar_page(900., cx).unwrap().step(key == Left).2)?);
+        }
+        let id = reader.update(cx, |v, w, cx| -> Result<_> {
+            v.open_gallery(files.clone(), 1, w, cx)?;
+            v.act(Cmd::Layout(PageLayoutMode::Double), w, cx);
+            v.act(Cmd::Order(SpreadOrder::RightToLeft), w, cx);
+            Ok(v.nav.reading().unwrap())
+        })??;
+        paint(cx)?;
+        ensure!(
+            reader.update(cx, |v, _, cx| v.toolbar_page(900., cx).unwrap().step(true)
+                == (Cmd::Next, tr("下一张"), true))?
+        );
+        // 右箭头在 RTL 下走上一组，从封面绕到末组；左箭头回封面，不得进入跳页。
+        for (key, expected) in [(Right, "4–5 / 5"), (Left, "1 / 5")] {
+            tap(reader, cx, test_button(key)?)?;
+            ensure!(
+                label(cx)? == expected && reader.update(cx, |v, _, _| v.modal == Modal::None)?,
+                "图集读数 {}",
+                label(cx)?
+            );
+        }
+        let position = test_button(Right)?;
+        handle.update(cx, |_, w, cx| {
+            hover(w, cx, position);
+            w.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-96.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            draw(w, cx);
+        })?;
+        ensure!(label(cx)? == "2–3 / 5", "图集滚轮 {}", label(cx)?);
+        tap(reader, cx, test_button(Jump)?)?;
+        ensure!(reader.update(cx, |v, _, _| {
+            v.editing_page(id, book_position::Host::Toolbar)
+        })?);
+        key(reader, cx, "escape")?;
+        paint(cx)?;
+        tap(reader, cx, test_button(PictureFold)?)?;
+        reader.update(cx, |v, _, cx| {
+            assert!(v.preferences(cx).pictures.classic_bar_folded);
+            state(cx).config.pictures.classic_bar = false;
+        })?;
+        paint(cx)?;
+        reader.update(cx, |_, _, cx| state(cx).config.pictures.classic_bar = true)?;
+        paint(cx)?;
+        ensure!(reader.update(cx, |v, _, cx| v.folded_hud(cx) == Some(id))?);
+        // 用工具栏右键菜单实际构造勾选和命令；恢复不应把默认策略改成始终隐藏。
+        let at = reader.update(cx, |v, _, _| v.chrome.toolbar.unwrap().bounds().center())?;
+        handle.update(cx, |_, w, cx| {
+            press(w, cx, at, MouseButton::Right, 1);
+            draw(w, cx);
+        })?;
+        reader.update(cx, |v, w, cx| v.test_reopen_hud(w, cx))?;
+        ensure!(reader.update(cx, |v, _, cx| v.folded_hud(cx).is_none()
+            && !v.preferences(cx).pictures.classic_bar_folded
+            && v.preferences(cx).hud == BarPolicy::Default)?);
+        // 设置中再隐藏一次策略，既不清掉折叠，也不能让用户需要点两次右键菜单。
+        reader.update(cx, |v, w, cx| {
+            v.fold_classic(id, true, cx);
+            v.act(Cmd::Hud(BarPolicy::Hidden), w, cx);
+        })?;
+        ensure!(reader.update(cx, |v, _, cx| !v.hud_visible(cx)
+            && v.folded_hud(cx) == Some(id))?);
+        // 重绘移除上一次弹层的遮罩，再向工具栏派发第二次右键。
+        paint(cx)?;
+        handle.update(cx, |_, w, cx| {
+            press(w, cx, at, MouseButton::Right, 1);
+            draw(w, cx);
+        })?;
+        reader.update(cx, |v, w, cx| v.test_reopen_hud(w, cx))?;
+        ensure!(reader.update(cx, |v, _, cx| v.hud_visible(cx)
+            && v.folded_hud(cx).is_none()
+            && !v.preferences(cx).pictures.classic_bar_folded)?);
+        reader.update(cx, |_, _, cx| {
+            Preference::HudCollapseButton.apply(state(cx), None)
+        })??;
+        paint(cx)?;
+        ensure!(test_button(PictureFold).is_err() && test_button(Fold).is_ok());
+        // 即使两个收起键都关闭，全屏的临时工具和退出键仍由独立入口控制。
+        reader.update(cx, |_, _, cx| {
+            Preference::ToolbarCollapseButton.apply(state(cx), None)
+        })??;
+        key(reader, cx, "ctrl-shift-f11")?;
+        mode(reader, cx, true).await?;
+        let center = reader.update(cx, |v, _, _| v.chrome.content.bounds().center())?;
+        tap(reader, cx, center)?;
+        until(reader, cx, "图片全屏工具", |v, _, _| {
+            v.tools_visible() && v.full_bar_live(id)
+        })
+        .await?;
+        paint(cx)?;
+        ensure!(test_button(PictureFold).is_err());
+        tap(reader, cx, test_button(Fold)?)?;
+        mode(reader, cx, false).await?;
+        ensure!(reader.update(
+            cx,
+            |v, _, cx| !v.preferences(cx).pictures.classic_bar_folded
+                && !v.preferences(cx).toolbar_folded
+        )?);
+        reader.update(cx, |v, w, cx| v.start_picture_edit(id, w, cx))?;
+        ensure!(label(cx)?.is_empty());
+        Ok(())
+    })
+}
+
+/// 生产窗的正常最小宽度较大。单独建一扇低最小宽度的测试窗，仍使用同一个
+/// WorkspaceWindow 和 GPUI 布局/命中链，验证真正的缩窗迁移而不是只试宽度公式。
+#[test]
+#[ignore = "Windows GPUI：临界宽度、箭头退场和跳页草稿迁移"]
+fn toolbar_narrow_counter() -> Result<()> {
+    use book_position::{Host, Probe::*, clear_probes, test_bounds, test_button};
+    run(async |_, cx| {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("短篇.fb2");
+        std::fs::write(
+            &path,
+            format!(
+                "<FictionBook><body><section><p>{}</p></section></body></FictionBook>",
+                "清晨。".repeat(3200)
+            ),
+        )?;
+        let file = Rc::new(RefCell::new(TextFile::book(path, tmp.path())?));
+        let reader = cx
+            .update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        show: false,
+                        focus: false,
+                        window_min_size: Some(size(px(240.), px(320.))),
+                        ..Default::default()
+                    },
+                    |w, cx| build_view(w, cx, None, false),
+                )
+            })
+            .await?;
+        let (id, handle) = reader.update(cx, |v, w, cx| {
+            v.add_text(file, true, false, None, w, cx);
+            (v.nav.reading().unwrap(), w.window_handle())
+        })?;
+        let resize = async |width: f32, cx: &mut Async| -> Result<()> {
+            handle.update(cx, |_, w, _| w.resize(size(px(width), px(580.))))?;
+            until(reader, cx, "窄窗调整", |_, w, _| {
+                (f32::from(w.viewport_size().width) - width).abs() < 1.
+            })
+            .await?;
+            handle.update(cx, |_, w, cx| {
+                clear_probes();
+                draw(w, cx);
+                draw(w, cx);
+            })?;
+            Ok(())
+        };
+        resize(350., cx).await?;
+        ensure!(reader.update(cx, |v, w, cx| {
+            v.toolbar_page(w.viewport_size().width.into(), cx)
+                .is_some_and(|p| p.arrows && p.compact)
+        })?);
+        ensure!(
+            test_bounds(Left)?.right() <= test_bounds(Jump)?.left()
+                && test_bounds(Jump)?.right() <= test_bounds(Right)?.left()
+        );
+        tap(reader, cx, test_button(Jump)?)?;
+        reader.update(cx, |v, _, _| v.field.set("３５％"))?;
+        ensure!(reader.update(cx, |v, _, _| v.editing_page(id, Host::Toolbar))?);
+        resize(270., cx).await?;
+        ensure!(reader.update(cx, |v, _, _| v.editing_page(id, Host::Float)
+            && v.field.value == "３５％")?);
+        key(reader, cx, "escape")?;
+        handle.update(cx, |_, w, cx| {
+            clear_probes();
+            draw(w, cx);
+        })?;
+        ensure!(
+            test_button(Left).is_err() && test_button(Right).is_err() && test_button(Rail).is_err()
+        );
+        tap(reader, cx, test_button(More)?)?;
+        ensure!(
+            reader.update(cx, |v, _, _| v.test_popup_rail_count())? == 1,
+            "溢出菜单应只出现一个缩略图条入口"
+        );
+        key(reader, cx, "escape")?;
+        tap(reader, cx, test_button(Jump)?)?;
+        ensure!(reader.update(cx, |v, _, _| v.editing_page(id, Host::Float))?);
         Ok(())
     })
 }

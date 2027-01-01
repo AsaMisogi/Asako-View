@@ -407,6 +407,14 @@ impl Ui {
                     c.fullscreen_bottom_bar_hover,
                 );
                 update(Cmd::AutoHud, c.show_hud_on_page_change);
+                update(
+                    Cmd::Prefer(Preference::ToolbarCollapseButton),
+                    c.show_toolbar_collapse_button,
+                );
+                update(
+                    Cmd::Prefer(Preference::HudCollapseButton),
+                    c.show_hud_collapse_button,
+                );
                 update(Cmd::ToolbarCounter, c.show_toolbar_page_counter);
                 update(
                     Cmd::Prefer(Preference::OutlineTicks),

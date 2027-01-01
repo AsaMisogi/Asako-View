@@ -7,8 +7,10 @@ use asakoview_core::{
 };
 use gpui::{Entity, FocusHandle, MouseDownEvent};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+mod header;
 mod input;
 pub use bar::{KeyOutcome, Menu};
+pub(crate) use header::{Draft as HeaderDraft, mini_header};
 pub use input::{CursorHint, Grab, cursor, paint};
 mod bar;
 pub(crate) mod output;
@@ -21,19 +23,34 @@ pub fn revision() -> u64 {
 }
 #[derive(Clone, PartialEq)]
 enum Change {
+    HeaderFooter(HeaderFooter),
     Text(PageId, Option<PageChanges>),
     // 一次旋转只保留一行，一次交换只保留两行。大书的历史不会按总页数倍增。
     Pages(Span),
+    /// 长距离拖动只保存稳定身份和终点，绝不把中间几千张页面装入撤销栈。
+    Move {
+        page_id: PageId,
+        index: usize,
+        focus_id: PageId,
+    },
 }
 #[derive(Clone, PartialEq)]
 struct Span {
+    headers: Option<HeaderFooter>,
     start: usize,
     focus: usize,
     slots: Vec<(PageSlot, Option<PageSource>, Option<PageChanges>)>,
 }
 impl Span {
-    fn capture(s: &EditSnapshot, start: usize, end: usize, focus: usize) -> Change {
+    fn capture(
+        s: &EditSnapshot,
+        start: usize,
+        end: usize,
+        focus: usize,
+        with_headers: bool,
+    ) -> Change {
         Change::Pages(Self {
+            headers: with_headers.then(|| s.header_footer.clone()),
             start,
             focus,
             slots: s.pages[start..end]
@@ -49,6 +66,9 @@ impl Span {
         })
     }
     fn restore(self, s: &mut EditSnapshot, remove: usize) {
+        if let Some(rule) = self.headers {
+            s.header_footer = rule;
+        }
         for p in s.pages.drain(self.start..self.start + remove) {
             s.clone_sources.remove(&p.id);
             s.changes.remove(&p.id);
@@ -94,6 +114,10 @@ pub struct PdfEditSession {
 
     options: PdfExportOptions,
     page_range: String,
+    /// 原件成员只用于决定哪些底图必须去旧字，不随本轮范围收缩而缩小。
+    source_rule: Option<Arc<HeaderFooterSpec>>,
+    scanning: Option<gpui::Task<()>>,
+    scan_error: Option<String>,
 }
 impl PdfEditSession {
     /// 导入页可在原页、克隆源、撤销与重做两边出现。仅迁移引用，不使编辑历史变脏。
@@ -158,6 +182,9 @@ impl PdfEditSession {
             exporting: None,
             options: PdfExportOptions::new(PdfExportFormat::Pdf, PathBuf::new()),
             page_range: String::new(),
+            source_rule: None,
+            scanning: None,
+            scan_error: None,
         }
     }
     pub fn dirty(&self) -> bool {
@@ -191,6 +218,45 @@ impl PdfEditSession {
     fn page(&self, id: PageId) -> Option<usize> {
         self.snapshot.pages.iter().position(|p| p.id == id)
     }
+    /// 拆分时冻结的是每张纸在原书中的编号，不是位置永久绑定的数字。
+    /// 一旦改动页序，转回动态展开；撤销回原页序时共享原表，无须把整张编号表放进 Move 历史。
+    fn reconcile_numbers(&mut self) {
+        let Some(source) = self.source_rule.as_ref().filter(|r| !r.fixed.is_empty()) else {
+            return;
+        };
+        let Some(r) = self.snapshot.header_footer.rule() else {
+            return;
+        };
+        let keep = r.start == source.start
+            && r.skip_first == source.skip_first
+            && r.ranges == source.ranges
+            && self.snapshot.pages.len() == self.original.pages.len()
+            && self
+                .snapshot
+                .pages
+                .iter()
+                .enumerate()
+                .all(|(i, p)| matches!(p.source,PageSource::Original{index} if index==i));
+        if keep == r.fixed.is_empty()
+            && let HeaderFooter::Set(rule) = &mut Arc::make_mut(&mut self.snapshot).header_footer
+        {
+            Arc::make_mut(rule).fixed = if keep {
+                source.fixed.clone()
+            } else {
+                Default::default()
+            };
+        }
+    }
+    fn mask_header(&self, slot: &PageSlot) -> bool {
+        match self.snapshot.source(slot) {
+            Ok(PageSource::Original { index }) => self
+                .source_rule
+                .as_ref()
+                .is_some_and(|r| r.number(*index, self.original.pages.len()).is_some()),
+            Ok(PageSource::ImportedPdf { .. }) => self.snapshot.header_footer != HeaderFooter::Keep,
+            _ => false,
+        }
+    }
     // 预览只需要一个物理源。复制页也可直接使用已冻结的来源，不构造整书副本。
     fn single(&self, page: usize) -> EditSnapshot {
         let s = &self.snapshot;
@@ -208,6 +274,12 @@ impl PdfEditSession {
         }
         let id = slot.id;
         EditSnapshot {
+            // 临时底图只移除既有受管字。新文字按完整页序在 GPUI 可见层绘制，绝不把它烘成 1/1。
+            header_footer: if self.mask_header(&s.pages[page]) {
+                HeaderFooter::Clear
+            } else {
+                HeaderFooter::Keep
+            },
             document: s.document,
             source_stamp: s.source_stamp,
             pages: vec![slot],
@@ -223,9 +295,17 @@ impl PdfEditSession {
         }
     }
     /// 原页重排后仍可走已有的优先级队列和瓦片渲染。只有有内容差异的页交给 A3。
-    pub fn render(&self, engine: &PdfEngine, key: &mut RasterKey) -> Option<Reply<Raster>> {
+    pub fn render(
+        &self,
+        engine: &PdfEngine,
+        key: &mut RasterKey,
+        priority: Priority,
+        generation: ViewportGen,
+        ticket: PaintTicket,
+    ) -> Option<Reply<Raster>> {
         let slot = self.snapshot.pages.get(key.page)?;
-        if slot.turn == Rotation::R0
+        if !self.mask_header(slot)
+            && slot.turn == Rotation::R0
             && !self.snapshot.changes.contains_key(&slot.id)
             && let Ok(PageSource::Original { index }) = self.snapshot.source(slot)
         {
@@ -233,8 +313,57 @@ impl PdfEditSession {
             return None;
         }
         let region = key.layer.region(slot.size())?;
-        Some(engine.preview_page(Arc::new(self.single(key.page)), slot.id, region))
+        Some(engine.preview_tracked(
+            Arc::new(self.single(key.page)),
+            slot.id,
+            region,
+            priority,
+            generation,
+            ticket,
+        ))
     }
+}
+/// 发现是会话任务，不绑定发起窗口。文档关闭时 task 随会话销毁，worker 下一页停止。
+fn discover_headers(book: DocumentId, cx: &mut App) {
+    let stamp = session(cx, book).snapshot.source_stamp;
+    let rx = app(cx).engine.as_ref().unwrap().headers(book, stamp);
+    let task = cx.spawn(async move |cx| {
+        let result = rx.recv().await.map_err(anyhow::Error::from).and_then(|r| r);
+        cx.update(|cx| {
+            let Some(e) = state(cx).notes.edits.get_mut(&book) else {
+                return;
+            };
+            if e.snapshot.source_stamp != stamp {
+                return;
+            }
+            e.scanning = None;
+            match result {
+                Ok(Some(rule)) => {
+                    let rule = Arc::new(rule);
+                    e.source_rule = Some(rule.clone());
+                    Arc::make_mut(&mut e.snapshot).header_footer = HeaderFooter::Set(rule);
+                    // 后台扫描可能落后于已经发生的页序编辑。
+                    e.reconcile_numbers();
+                    invalidate(book, 0..usize::MAX, cx);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    e.scan_error = Some(
+                        match err.to_string().as_str() {
+                            "存在多套页眉和页脚规则，不能自动合并" => {
+                                tr("存在多套页眉和页脚规则，不能自动合并")
+                            }
+                            _ => tr("无法读取页眉和页脚规则"),
+                        }
+                        .into(),
+                    );
+                    e.error = e.scan_error.clone();
+                }
+            }
+            cx.refresh_windows();
+        });
+    });
+    session_mut(cx, book).scanning = Some(task);
 }
 fn session(cx: &App, book: DocumentId) -> &PdfEditSession {
     &app(cx).notes.edits[&book]
@@ -270,6 +399,9 @@ fn project(
     exit: bool,
     cx: &mut App,
 ) {
+    if !exit {
+        session_mut(cx, book).reconcile_numbers();
+    }
     let a = state(cx);
     let e = &a.notes.edits[&book];
     let pages = &e.snapshot.pages;
@@ -341,7 +473,7 @@ fn project(
     }
     a.notes.revision += 1;
     let (start, _, end) = affected(&old.pages, pages);
-    let changed = if exit {
+    let changed = if exit || e.snapshot.header_footer != HeaderFooter::Keep {
         0..usize::MAX
     } else if pages.len() == old.pages.len() {
         start..end
@@ -352,7 +484,7 @@ fn project(
 }
 pub(crate) fn prepare_output(book: DocumentId, cx: &mut App) -> bool {
     let e = session(cx, book);
-    if e.busy() || e.active.as_ref().is_some_and(Active::composing) {
+    if e.scanning.is_some() || e.busy() || e.active.as_ref().is_some_and(Active::composing) {
         return false;
     }
     accept(book, false, cx);
@@ -400,6 +532,24 @@ impl WorkspaceWindow {
         if !self.supports(Cmd::PdfEdit, cx) || self.editing_pdf(cx).is_some() {
             return;
         }
+        use asakoview_pdf::Restriction::*;
+        let Some(engine) = &app(cx).engine else {
+            return;
+        };
+        match engine.check_edit(doc(cx, id).meta.id) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return self.notify(
+                    match reason {
+                        Encrypted => tr("不能编辑加密 PDF"),
+                        ReadOnly => tr("文档禁止修改"),
+                        Signed => tr("不能修改已签名文档"),
+                    },
+                    cx,
+                );
+            }
+            Err(err) => return self.notify(save::failure(&err), cx),
+        }
         let meta = doc(cx, id).meta.clone();
         let book = meta.id;
         let a = app(cx);
@@ -444,6 +594,7 @@ impl WorkspaceWindow {
             self.notify(tr("编辑 PDF 时暂用原色"), cx);
         }
         state(cx).notes.edits.insert(book, e);
+        discover_headers(book, cx);
         project(book, &old, None, false, cx);
         self.modal = Modal::None;
         self.list_page = None;
@@ -483,6 +634,10 @@ impl WorkspaceWindow {
         };
         e.touch();
         match change.after {
+            Change::HeaderFooter(mode) => {
+                Arc::make_mut(&mut e.snapshot).header_footer = mode;
+                invalidate(book, 0..usize::MAX, cx);
+            }
             Change::Text(id, changes) => {
                 let page = e.page(id).unwrap();
                 let s = Arc::make_mut(&mut e.snapshot);
@@ -497,6 +652,28 @@ impl WorkspaceWindow {
                 {
                     edit(cx, i).jump(page);
                 }
+            }
+            Change::Move {
+                page_id,
+                index,
+                focus_id,
+            } => {
+                let old = e.snapshot.clone();
+                let mut s = (*old).clone();
+                let from = e.page(page_id).expect("回放已验证的移动");
+                s.move_to_gap(from, index + usize::from(index > from))
+                    .expect("回放有效间隙");
+                s.remap_marks(app(cx).notes.original(&session(cx, book).original))
+                    .expect("回放有效页表");
+                let target = s.pages.iter().position(|p| p.id == focus_id).unwrap();
+                session_mut(cx, book).snapshot = Arc::new(s);
+                project(
+                    book,
+                    &old,
+                    self.nav.reading().map(|id| (id, target)),
+                    false,
+                    cx,
+                );
             }
             Change::Pages(span) => {
                 let Change::Pages(previous) = change.before else {
@@ -520,15 +697,84 @@ impl WorkspaceWindow {
             }
         }
     }
+    pub(crate) fn can_drag_page(&self, book: DocumentId, cx: &App) -> bool {
+        self.editing_pdf(cx) == Some(book)
+            && self.modal == Modal::None
+            && self.closing.is_none()
+            && !app(cx).blocked()
+            && !session(cx, book).busy()
+            && !session(cx, book)
+                .active
+                .as_ref()
+                .is_some_and(Active::composing)
+    }
+    /// 先排除 no-op 才接受活动框。拖拽期间不碰快照，松手后只投影一次。
+    pub(crate) fn move_pdf_gap(
+        &mut self,
+        book: DocumentId,
+        page_id: PageId,
+        gap: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_drag_page(book, cx) {
+            return;
+        }
+        let tab = self.nav.reading().unwrap();
+        let e = session(cx, book);
+        let Some(from) = e.page(page_id) else { return };
+        if gap == from || gap == from + 1 || gap > e.snapshot.pages.len() {
+            return;
+        }
+        let focus_id = e.snapshot.pages[doc(cx, tab).current()].id;
+        accept(book, false, cx);
+        let old = session(cx, book).snapshot.clone();
+        let mut next = (*old).clone();
+        let Some(index) = next.move_to_gap(from, gap) else {
+            return;
+        };
+        if let Err(err) = next.remap_marks(app(cx).notes.original(&session(cx, book).original)) {
+            return self.notify(err.to_string(), cx);
+        }
+        let e = session_mut(cx, book);
+        e.snapshot = Arc::new(next);
+        e.history.record(Edit {
+            before: Change::Move {
+                page_id,
+                index: from,
+                focus_id,
+            },
+            after: Change::Move {
+                page_id,
+                index,
+                focus_id: page_id,
+            },
+        });
+        e.touch();
+        project(book, &old, Some((tab, index)), false, cx);
+    }
     fn pages_pdf(
         &mut self,
         book: DocumentId,
         action: Action,
         insert: Vec<PageSlot>,
+        imported: Option<HeaderFooterSpec>,
         cx: &mut Context<Self>,
     ) {
         let id = self.nav.reading().unwrap();
         let page = doc(cx, id).current();
+        if let Action::Move(step) = action {
+            let page_id = session(cx, book).snapshot.pages[page].id;
+            return self.move_pdf_gap(
+                book,
+                page_id,
+                if step < 0 {
+                    page.saturating_sub(1)
+                } else {
+                    page + 2
+                },
+                cx,
+            );
+        }
         accept(book, false, cx);
         let old = session(cx, book).snapshot.clone();
         let mut s = (*old).clone();
@@ -550,6 +796,23 @@ impl WorkspaceWindow {
                     return;
                 }
                 target += 1;
+                // 空白文档规则可接纳一套外部规则，成员范围平移到插入位置，编号按本书重算。
+                // 已有规则的冲突在文件选择回调中由用户确认；整笔导入只落一个可逆历史节点。
+                if let Some(mut rule) = imported
+                    && s.header_footer == HeaderFooter::Keep
+                {
+                    let n = insert.len();
+                    let mut ranges = vec![];
+                    for i in 0..n {
+                        if rule.number(i, n).is_some() {
+                            push_member(&mut ranges, target + i)
+                        }
+                    }
+                    rule.ranges = ranges;
+                    rule.skip_first = false;
+                    rule.fixed = Default::default();
+                    s.header_footer = HeaderFooter::Set(Arc::new(rule));
+                }
                 s.pages.splice(target..target, insert);
             }
             Duplicate => {
@@ -568,13 +831,6 @@ impl WorkspaceWindow {
                     R270 => R0,
                 };
             }
-            Move(step) => {
-                target = page.saturating_add_signed(step).min(s.pages.len() - 1);
-                if target == page {
-                    return;
-                }
-                s.pages.swap(page, target);
-            }
             Remove if s.pages.len() > 1 => {
                 let p = s.pages.remove(page);
                 s.changes.remove(&p.id);
@@ -589,12 +845,65 @@ impl WorkspaceWindow {
         let e = session_mut(cx, book);
         e.snapshot = Arc::new(s);
         let (start, end, new_end) = affected(&old.pages, &e.snapshot.pages);
+        let with_headers = old.header_footer != e.snapshot.header_footer;
         e.history.record(Edit {
-            before: Span::capture(&old, start, end, page),
-            after: Span::capture(&e.snapshot, start, new_end, target),
+            before: Span::capture(&old, start, end, page, with_headers),
+            after: Span::capture(&e.snapshot, start, new_end, target, with_headers),
         });
         e.touch();
         self.list_page = None;
         project(book, &old, Some((id, target)), false, cx);
     }
+}
+
+#[test]
+fn split_numbers_thaw_on_move_and_restore_on_undo() {
+    // 模拟第 9、3 页乱序拆成两张，普通旋转不改变页码，换页后必须按两页新书展开。
+    let mut meta = test_session().meta;
+    Arc::make_mut(&mut meta).pages.truncate(2);
+    let mut e = PdfEditSession::new(meta, (0, std::time::UNIX_EPOCH), &Default::default());
+    let mut rule = HeaderFooterSpec::default();
+    rule.slots[4] = "{page}/{pages}".into();
+    let mode = HeaderFooter::Set(Arc::new(rule)).selection(10, &[8, 2], false);
+    let HeaderFooter::Set(source) = mode else {
+        panic!("应有两页编号")
+    };
+    e.source_rule = Some(source.clone());
+    let s = Arc::make_mut(&mut e.snapshot);
+    s.header_footer = HeaderFooter::Set(source.clone());
+    s.pages[0].turn = Rotation::R90;
+    e.reconcile_numbers();
+    let first = |e: &PdfEditSession| {
+        e.snapshot
+            .header_footer
+            .rule()
+            .unwrap()
+            .number(0, 2)
+            .unwrap()
+    };
+    assert_eq!(first(&e).page, 9);
+    assert_eq!(Arc::make_mut(&mut e.snapshot).move_to_gap(0, 2), Some(1));
+    e.reconcile_numbers();
+    assert_eq!(
+        first(&e),
+        HeaderNumber {
+            page: 1,
+            pages: 2,
+            count: 2
+        }
+    );
+    assert_eq!(Arc::make_mut(&mut e.snapshot).move_to_gap(1, 0), Some(0));
+    e.reconcile_numbers();
+    assert_eq!(
+        first(&e),
+        HeaderNumber {
+            page: 9,
+            pages: 10,
+            count: 10
+        }
+    );
+    assert!(Arc::ptr_eq(
+        &source.fixed,
+        &e.snapshot.header_footer.rule().unwrap().fixed
+    ));
 }

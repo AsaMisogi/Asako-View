@@ -1013,6 +1013,7 @@ impl WorkspaceWindow {
                     f.office = office.clone();
                     f.stamp = *stamp;
                     f.buf.saved_snapshot(revision);
+                    let was_markdown = f.writing_markdown();
                     let old_lang = f.lang;
                     let changed = f.path.as_ref() != Some(&path);
                     f.key = key;
@@ -1041,9 +1042,17 @@ impl WorkspaceWindow {
                     let recolor = f.lang != old_lang;
                     drop(f);
                     if changed {
-                        for e in state(cx).sessions.values_mut() {
+                        // 同一草稿可在不同工作区各有视图；仅首次适用时分别读取当前 owner，
+                        // 普通 Markdown 改名或再次保存不能覆盖这些标签各自的折叠状态。
+                        let first_markdown = !was_markdown && file.borrow().writing_markdown();
+                        let a = state(cx);
+                        for e in a.sessions.values_mut() {
+                            let owner = e.owner;
                             if let Some(s) = e.text_mut().filter(|s| Rc::ptr_eq(&s.file, &file)) {
                                 s.reset_route();
+                                if first_markdown {
+                                    s.init_format_bar(a.config.prefs(a.routing.scope(owner)));
+                                }
                             }
                         }
                         state(cx).sync_document_zoom();

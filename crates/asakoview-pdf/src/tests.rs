@@ -1521,3 +1521,410 @@ fn large_book_stream() -> Result<()> {
     eprintln!("close={:?}", t.elapsed());
     Ok(())
 }
+
+/// 门禁：不借用应用状态或本地侧车。在每轮断开文档后从实际 PDF 读回标记和真字。
+#[test]
+fn header_mixed_roundtrip() -> Result<()> {
+    use annotation::{Annotation, Color, LocalMark, Mark};
+    use pdfium_render::prelude::{PdfPageAnnotationCommon, Pdfium, PdfiumLibraryBindingsAccessor};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("中文校样.pdf");
+    std::fs::write(
+        &path,
+        page_fixture(1., "/CropBox [24 30 954 738] /Rotate 90"),
+    )?;
+    let e = PdfEngine::new()?;
+    eprintln!("DLL: {}", locate_pdfium()?.display());
+    let open = || e.open(path.clone()).recv_blocking().unwrap();
+    let save = |s| -> Result<()> {
+        let doc = committed(&e, s)?;
+        e.close(doc.id).recv_blocking()??;
+        Ok(())
+    };
+    let inspect = |path: &std::path::Path, index: usize, annot: bool| -> Result<_> {
+        let pdf = Pdfium::default();
+        let file = pdf.load_pdf_from_file(path, None)?;
+        let page = file.pages().get(index.try_into()?)?;
+        if annot {
+            assert!(
+                page.annotations()
+                    .iter()
+                    .any(|a| a.contents().as_deref() == Some("保留批注"))
+            )
+        }
+        let b = page.bindings();
+        edit::header::scan(b, b.get_handle_from_page(&page), true)
+    };
+    let mut s = draft(&open()?)?;
+    s.pages.insert(0, PageSlot::a4(PageId(20), false));
+    s.pages.push(PageSlot::a4(PageId(21), true));
+    s.changes
+        .entry(PageId(1))
+        .or_default()
+        .boxes
+        .push(sample_box(PageId(1), "普通中文框"));
+    s.marks.push(LocalMark {
+        annotation: Annotation {
+            id: 42,
+            page: 1,
+            color: Color::Sky,
+            mark: Mark::Note {
+                position: (100., 100.),
+                text: "保留批注".into(),
+            },
+        },
+        excerpt: String::new(),
+    });
+    let layer = s.committed_layer();
+    let notes = s.marks.clone();
+    save(s)?;
+    let mut s = draft(&open()?)?;
+    s.pages[1].turn = Rotation::R90;
+    let mut rule = HeaderFooterSpec {
+        skip_first: true,
+        file: "中文校样.pdf".into(),
+        date: "2027-01-01".into(),
+        rgba: [12, 34, 56, 128],
+        ..Default::default()
+    };
+    rule.slots[0] = "{file}".into();
+    rule.slots[4] = "第 {page} 页 / 共 {pages} 页".into();
+    s.header_footer = HeaderFooter::Set(Arc::new(rule.clone()));
+    save(s)?;
+    assert!(inspect(&path, 0, false)?.is_empty());
+    let items = inspect(&path, 1, true)?;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].text, rule.file);
+    assert_eq!(items[1].text, "第 1 页 / 共 3 页");
+    assert_eq!(items[0].rgba, rule.rgba);
+    let [a, b, c, d, x, y] = items[0].matrix;
+    assert_eq!([a, b, c, d], [-1., 0., 0., -1.]);
+    assert!(
+        (x - (954. - 15. * 72. / 25.4)).abs() < 0.02
+            && (y - (30. + 10. * 72. / 25.4 + 11.)).abs() < 0.02
+    );
+    assert_eq!(inspect(&path, 2, false)?[1].text, "第 2 页 / 共 3 页");
+    let mut s = draft(&open()?)?;
+    let read = e
+        .headers(s.document, s.source_stamp)
+        .recv_blocking()??
+        .unwrap();
+    assert_eq!(read, rule);
+    assert_eq!(
+        e.search(s.document, "中文校样".into())
+            .recv_blocking()??
+            .len(),
+        2
+    );
+    let copied: String = e
+        .page_text(s.document, 1)
+        .recv_blocking()??
+        .chars
+        .iter()
+        .map(|c| c.ch)
+        .collect();
+    assert!(copied.contains("中文校样.pdf"), "{copied}");
+    let mut rule = read;
+    rule.ranges = vec![1..=1];
+    rule.slots[4] = "新版 {page}/{count} · {date}".into();
+    s.header_footer = HeaderFooter::Set(Arc::new(rule.clone()));
+    save(s)?;
+    let items = inspect(&path, 1, true)?;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].text, "新版 1/1 · 2027-01-01");
+    assert!(inspect(&path, 2, false)?.is_empty());
+    let doc = open()?;
+    e.save_annotations(doc.id, None, layer, notes)
+        .recv_blocking()??;
+    e.close(doc.id).recv_blocking()??;
+    assert_eq!(items, inspect(&path, 1, true)?);
+    let s = draft(&open()?)?;
+    let split = dir.path().join("拆分.pdf");
+    let mut opts = PdfExportOptions::new(PdfExportFormat::Pdf, split.clone());
+    opts.ranges = vec![1..=1];
+    e.export(Arc::new(s.clone()), opts, Default::default())
+        .recv_blocking()??;
+    assert_eq!(inspect(&split, 0, true)?, items);
+    let mut imported = s.clone();
+    imported.pages.push(PageSlot {
+        id: PageId(19),
+        base_size: s.pages[1].base_size,
+        turn: Rotation::R0,
+        content_rev: 0,
+        source: PageSource::ImportedPdf {
+            path: split.clone(),
+            source_stamp: storage::version(&split)?.unwrap(),
+            page_index: 0,
+        },
+    });
+    let dest = dir.path().join("导入.pdf");
+    e.export(
+        Arc::new(imported),
+        PdfExportOptions::new(PdfExportFormat::Pdf, dest.clone()),
+        Default::default(),
+    )
+    .recv_blocking()??;
+    assert_eq!(inspect(&dest, 3, true)?, items);
+    let mut s = s;
+    s.header_footer = HeaderFooter::Clear;
+    save(s)?;
+    for i in 0..3 {
+        assert!(inspect(&path, i, i == 1)?.is_empty())
+    }
+    let s = draft(&open()?)?;
+    assert!(
+        e.headers(s.document, s.source_stamp)
+            .recv_blocking()??
+            .is_none()
+    );
+    for word in ["新版", "中文校样", "第 1 页"] {
+        assert!(
+            e.search(s.document, word.into())
+                .recv_blocking()??
+                .is_empty()
+        )
+    }
+    let probe = e
+        .probe_page(Arc::new(s.clone()), PageId(2))
+        .recv_blocking()??;
+    assert_eq!(probe.boxes.len(), 1);
+    assert_eq!(probe.boxes[0].text, "普通中文框");
+    e.close(s.document).recv_blocking()??;
+    Ok(())
+}
+
+#[test]
+fn headers_across_all_exports_and_renumber() -> Result<()> {
+    use PdfExportFormat::*;
+    use std::io::Read;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("带页码.pdf");
+    std::fs::write(&path, fixture(1.))?;
+    let engine = PdfEngine::new()?;
+    let meta = engine.open(path.clone()).recv_blocking()??;
+    assert_eq!(engine.check_edit(meta.id)?, None);
+    let mut s = draft(&meta)?;
+    for i in 2..=5 {
+        s.pages.push(PageSlot::a4(PageId(i), false));
+    }
+    let rule = HeaderFooterSpec {
+        slots: [
+            "校对稿".into(),
+            "居中".into(),
+            "{file}".into(),
+            "{date}".into(),
+            "{page}/{pages}/{count}".into(),
+            "页尾".into(),
+        ],
+        file: "带页码.pdf".into(),
+        date: "2027-01-01".into(),
+        start: 9,
+        skip_first: true,
+        rgba: [0, 64, 128, 128],
+        bold: true,
+        ..Default::default()
+    };
+    s.header_footer = HeaderFooter::Set(Arc::new(rule.clone()));
+    let s = Arc::new(s);
+    let export = |f, name: &str, renumber: bool, range| -> Result<_> {
+        let path = dir.path().join(name);
+        let mut options = PdfExportOptions::new(f, path.clone());
+        options.renumber = renumber;
+        options.ranges = range;
+        options.dpi = 72;
+        engine
+            .export(s.clone(), options, Default::default())
+            .recv_blocking()??;
+        Ok(path)
+    };
+    for (f, name) in [
+        (Png, "proof.png"),
+        (Jpeg, "proof.jpg"),
+        (Webp, "proof.webp"),
+    ] {
+        let img = image::open(export(f, name, false, vec![1..=1])?)?.to_rgb8();
+        let ink = img.rows().take(65).flatten().filter(|p| p[0] < 220).count();
+        assert!(ink > 30, "{name} 缺少页眉");
+        if f == Png {
+            assert!(img.pixels().all(|p| p[0] >= 125), "重复叠印")
+        }
+    }
+    let range = vec![4..=4, 1..=1];
+    for (f, name) in [
+        (Txt, "proof.txt"),
+        (Markdown, "proof.md"),
+        (Docx, "proof.docx"),
+    ] {
+        let out = export(f, name, false, range.clone())?;
+        let data = if f == Docx {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(out)?)?;
+            let mut data = String::new();
+            z.by_name("word/document.xml")?.read_to_string(&mut data)?;
+            data
+        } else {
+            std::fs::read_to_string(out)?
+        };
+        assert_eq!(data.matches("校对稿").count(), 2, "{name}");
+        assert_eq!(data.matches("页尾").count(), 2, "{name}");
+        assert!(
+            data.contains("12/5/4") && data.contains("9/5/4"),
+            "{name} {data}"
+        );
+    }
+    for (renumber, name, expected) in [
+        (false, "沿用.pdf", ["12/5/4", "9/5/4"]),
+        (true, "重编.pdf", ["9/2/2", "10/2/2"]),
+    ] {
+        let split = engine
+            .open(export(Pdf, name, renumber, range.clone())?)
+            .recv_blocking()??;
+        let mut copy = draft(&split)?;
+        let restored = engine
+            .headers(split.id, copy.source_stamp)
+            .recv_blocking()??
+            .unwrap();
+        for (i, number) in expected.iter().enumerate() {
+            assert_eq!(
+                restored.expand(&restored.slots[4], restored.number(i, 2).unwrap())?,
+                *number
+            );
+            let text = engine.page_text(split.id, i).recv_blocking()??.text();
+            assert!(text.contains(number), "{name}: {text}");
+        }
+        let PagePart::Text(t) = engine
+            .export_part(Arc::new(copy.clone()), 0, false, PageRequest::Text)
+            .recv_blocking()??
+        else {
+            panic!()
+        };
+        assert_eq!(t.matches("校对稿").count(), 1);
+        assert!(t.starts_with("校对稿") && t.ends_with("页尾"));
+        let p = engine
+            .probe_page(Arc::new(copy.clone()), PageId(1))
+            .recv_blocking()??;
+        assert!(p.lines.is_empty() && p.boxes.is_empty(), "受管文字误入正文");
+        copy.header_footer = HeaderFooter::Set(Arc::new(restored));
+        committed(&engine, copy)?;
+        engine.close(split.id).recv_blocking()??;
+    }
+    // 0% 不是移除。仍要能从 PDF 找回可编辑规则，图片则不应留下底板或残影。
+    let mut hidden = (*s).clone();
+    let mut transparent = rule.clone();
+    transparent.rgba[3] = 0;
+    hidden.header_footer = HeaderFooter::Set(Arc::new(transparent));
+    let out = dir.path().join("透明.pdf");
+    let mut opts = PdfExportOptions::new(Pdf, out.clone());
+    opts.ranges = vec![1..=1];
+    engine
+        .export(Arc::new(hidden), opts, Default::default())
+        .recv_blocking()??;
+    let doc = engine.open(out).recv_blocking()??;
+    let mut hidden = draft(&doc)?;
+    let recovered = engine
+        .headers(doc.id, hidden.source_stamp)
+        .recv_blocking()??
+        .unwrap();
+    assert_eq!(recovered.rgba[3], 0);
+    hidden.header_footer = HeaderFooter::Set(Arc::new(recovered));
+    let out = dir.path().join("透明.png");
+    let mut opts = PdfExportOptions::new(Png, out.clone());
+    opts.dpi = 72;
+    engine
+        .export(Arc::new(hidden), opts, Default::default())
+        .recv_blocking()??;
+    assert!(
+        image::open(out)?
+            .to_rgb8()
+            .pixels()
+            .all(|p| p.0 == [255; 3])
+    );
+    engine.close(doc.id).recv_blocking()??;
+    let mut broken = (*s).clone();
+    let mut invalid = rule;
+    invalid.slots[0] = "不能写\u{10ffff}".into();
+    broken.header_footer = HeaderFooter::Set(Arc::new(invalid));
+    let err = committed(&engine, broken).unwrap_err();
+    let reason = format!("{err:#}");
+    assert!(
+        reason.contains("第 2 页槽位 1") && reason.contains("U+10FFFF"),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, fixture(1.));
+    engine.close(meta.id).recv_blocking()??;
+    Ok(())
+}
+
+#[test]
+fn edited_thumbnail_ticket_and_generation_are_honored() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("工单.pdf");
+    std::fs::write(&path, fixture(1.))?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(path).recv_blocking()??;
+    let mut s = draft(&doc)?;
+    s.pages[0].turn = Rotation::R90;
+    let s = Arc::new(s);
+    let clock = ViewportClock::default();
+    let region = Layer::Base { long_edge: 144 }
+        .region(s.pages[0].size())
+        .unwrap();
+    let issue = |generation, ticket| {
+        engine.preview_tracked(
+            s.clone(),
+            PageId(1),
+            region,
+            Priority::Thumbnail,
+            generation,
+            ticket,
+        )
+    };
+    let t = PaintTicket::new(Priority::Thumbnail, 0);
+    assert!(t.withdraw());
+    let cancelled = issue(clock.current(), t).recv_blocking()?;
+    assert!(matches!(cancelled,Err(err) if err.is::<Cancelled>()));
+    let stale = clock.current();
+    clock.advance();
+    let cancelled = issue(stale, PaintTicket::new(Priority::Thumbnail, 0)).recv_blocking()?;
+    assert!(matches!(cancelled,Err(err) if err.is::<Cancelled>()));
+    let t = PaintTicket::new(Priority::Thumbnail, 0);
+    assert!(t.rank() > PaintTicket::new(Priority::VisibleTile, 999).rank());
+    let raster = issue(clock.current(), t.clone()).recv_blocking()??;
+    assert!(!t.withdraw() && raster.height == 144);
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+
+/// 只构造签名字典，验证编辑门禁按对象存在性判断，不涉及证书内容。
+#[test]
+fn signature_field_prevents_edit_before_and_at_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("签名栏.pdf");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sign) /P 3 0 R /Rect [0 0 20 10] /V 5 0 R >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /Contents <0000> >>",
+    ];
+    let mut pdf = String::from("%PDF-1.5\n");
+    let mut xref = String::from("xref\n0 6\n0000000000 65535 f \n");
+    for (i, obj) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", i + 1, obj));
+    }
+    let pdf = format!(
+        "{pdf}{xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    );
+    std::fs::write(&path, &pdf)?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(path.clone()).recv_blocking()??;
+    assert_eq!(engine.check_edit(doc.id)?, Some(Restriction::Signed));
+    let mut s = draft(&doc)?;
+    s.pages[0].turn = Rotation::R90;
+    assert!(format!("{:#}", committed(&engine, s).unwrap_err()).contains("不能修改已签名文档"));
+    assert_eq!(std::fs::read_to_string(path)?, pdf);
+    engine.close(doc.id).recv_blocking()??;
+    assert!(engine.check_edit(doc.id).is_err());
+    Ok(())
+}

@@ -15,6 +15,7 @@ macro_rules! smoke_ui {
 #[macro_use]
 mod i18n;
 use i18n::tr;
+mod a11y;
 mod anim;
 mod annotations;
 mod app_state;

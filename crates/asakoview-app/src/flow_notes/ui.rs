@@ -214,7 +214,8 @@ impl WorkspaceWindow {
                 .text_color(theme(cx).muted)
                 .child(tr("还没有标注"));
         }
-        div().flex_1().min_h_0().child(
+        self.side_list(
+            id,
             uniform_list(
                 ("flow-marks", id),
                 count,
@@ -293,7 +294,11 @@ impl WorkspaceWindow {
                         .collect::<Vec<_>>()
                 }),
             )
-            .size_full(),
+            .track_scroll(&self.list)
+            .h_full()
+            .min_w_0()
+            .flex_1(),
+            cx,
         )
     }
 }

@@ -68,7 +68,10 @@ impl Fixed {
             .recv_blocking()?
     }
     pub fn band(&self, i: usize, marks: bool, r: tile::Region) -> Result<RgbaImage> {
-        let PagePart::Pixels(mut p) = self.part(i, marks, PageRequest::Band(r))? else {
+        self.pixels(i, marks, PageRequest::Band(r))
+    }
+    fn pixels(&self, i: usize, marks: bool, request: PageRequest) -> Result<RgbaImage> {
+        let PagePart::Pixels(mut p) = self.part(i, marks, request)? else {
             unreachable!()
         };
         for c in p.bgra.as_chunks_mut::<4>().0 {
@@ -95,16 +98,16 @@ impl Fixed {
                     PageBlock::Table(rows) => Block::Table(Grid::new(rows)),
                     PageBlock::Image(r) => {
                         let scale = o.dpi as f64 / 72.;
-                        let img = self.band(
+                        let img = self.pixels(
                             i,
                             o.marks,
-                            tile::Region {
+                            PageRequest::BodyBand(tile::Region {
                                 scale,
                                 x: (r.x * scale).floor() as _,
                                 y: (r.y * scale).floor() as _,
                                 width: (r.width * scale).ceil() as _,
                                 height: (r.height * scale).ceil() as _,
-                            },
+                            }),
                         )?;
                         Block::Picture(
                             j.png(img, &format!("block-{i}-{}", s.blocks.len()))?,

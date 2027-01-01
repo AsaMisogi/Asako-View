@@ -380,6 +380,20 @@ impl Picture {
             Some(ratio + w / h)
         })
     }
+    pub(crate) fn classic_folded(&self) -> bool {
+        self.bar_folded && !self.editor.active()
+    }
+    /// 仅在新建或显式恢复备份时读取初值。普通 prefs 刷新不得同步另一张图的开合状态。
+    pub(crate) fn init_panels(&mut self, c: &PicturePrefs) {
+        self.bar_folded = c.classic_bar_folded;
+        self.bar_open = anim::Tween::at(f32::from(!self.bar_folded));
+        self.filmstrip.open = c.filmstrip_open;
+        self.filmstrip.reveal = anim::Tween::at(f32::from(self.filmstrip_open()));
+        self.layers.open = c.layers_open;
+        if self.editor.active() {
+            self.editor.init_sidebar(c);
+        }
+    }
     fn double(&self) -> bool {
         self.spread.mode == PageLayoutMode::Double
     }
@@ -395,6 +409,23 @@ impl Picture {
     fn group(&self, index: usize) -> &[PathBuf] {
         let n = if self.paired(index) { 2 } else { 1 };
         &self.files[index..(index + n).min(self.files.len())]
+    }
+    /// 只读快照与底部轨道取同一个预览起点；可点击性沿用实际循环分组，
+    /// 单张及仅有一组的双页不发送原地翻图命令，也不把动画帧计作图片。
+    pub(crate) fn toolbar_pages(&self) -> Option<((usize, usize), usize, book_position::Turns)> {
+        let total = self.files.len();
+        if total == 0 || self.editor.active() {
+            return None;
+        }
+        let i = self.indicator().min(total - 1);
+        let last = (i + 1 + usize::from(self.paired(i))).min(total);
+        let single_group = total == 1 || self.double() && !self.spread.cover && total == 2;
+        let turns = book_position::Turns {
+            rtl: self.right_to_left(),
+            enabled: [false, true]
+                .map(|forward| !single_group && self.neighbour(forward, 1) != self.index),
+        };
+        Some(((i + 1, last), total, turns))
     }
     pub(crate) fn indicator(&self) -> usize {
         self.strip.as_ref().map_or(self.index, |s| s.target)
@@ -480,6 +511,13 @@ impl WorkspaceWindow {
         self.refresh_folder(id, w, cx);
     }
 
+    /// 点击把手和右键显式展开共用入口；悬浮栏的临时退场不走这里。
+    pub(crate) fn fold_classic(&mut self, id: TabId, folded: bool, cx: &mut Context<Self>) {
+        pic_mut(cx, id).bar_folded = folded;
+        self.remember_panel("pictures.classic_bar_folded", folded, cx);
+        cx.notify();
+    }
+
     fn create_picture(
         &mut self,
         path: PathBuf,
@@ -495,7 +533,7 @@ impl WorkspaceWindow {
             a.recent(path.clone());
         }
         let prefs = &a.config.prefs(a.routing.scope(owner)).pictures;
-        let session = Picture {
+        let mut session = Picture {
             files: Arc::new(vec![path.clone()]),
             gallery: false,
             network: None,
@@ -540,6 +578,7 @@ impl WorkspaceWindow {
             last_wheel: None,
             last_jump: None,
         };
+        session.init_panels(prefs);
         a.sessions.insert(
             id,
             TabEntry {
@@ -770,7 +809,7 @@ impl WorkspaceWindow {
                     .change_image(!rotating || p.prefs.keep_rotation_zoom);
             }
             DismissHud if p.prefs.classic_bar && !self.app_fullscreen() => {
-                pic_mut(cx, id).bar_folded = true;
+                self.fold_classic(id, true, cx);
             }
             PictureTool(tool) => {
                 if tool == Tool::Details {

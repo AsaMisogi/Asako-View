@@ -90,10 +90,11 @@ fn slot(i: usize) -> f32 {
 fn syntax_width(width: f32) -> f32 {
     if width >= 760. { 128. } else { SLOT }
 }
-fn capacity(width: f32, syntax: bool, count: usize) -> usize {
+fn capacity(width: f32, syntax: bool, fold: bool, count: usize) -> usize {
     let available = width
         - 16.
-        - SLOT
+        // 关闭收起键时，完整归还末端的一个槽（宽度已折回逻辑单位）。
+        - if fold { SLOT } else { 0. }
         - if syntax {
             syntax_width(width) + 13.
         } else {
@@ -111,10 +112,12 @@ fn capacity(width: f32, syntax: bool, count: usize) -> usize {
 
 #[test]
 fn toolbar_reserves_groups_more_and_fold() {
+    assert!(capacity(200., false, false, 16) > capacity(200., false, true, 16));
     for syntax in [true, false] {
-        assert_eq!(capacity(880., syntax, 16), 16);
+        assert_eq!(capacity(880., syntax, true, 16), 16);
         for width in 135..890 {
-            let n = capacity(width as f32, syntax, 16);
+            let n = capacity(width as f32, syntax, true, 16);
+            assert!(capacity(width as f32, syntax, false, 16) >= n);
             let used = (0..n).map(|i| slot(i) + gap(i)).sum::<f32>()
                 + SLOT
                 + 16.
@@ -208,6 +211,18 @@ impl WorkspaceWindow {
         let scale = prefs(cx).ui_font_scale;
         row()
             .id(("md-fold", id))
+            .map(|b| {
+                #[cfg(all(test, windows))]
+                let b = book_position::probe(
+                    b,
+                    if expand {
+                        book_position::Probe::FormatOpen
+                    } else {
+                        book_position::Probe::FormatFold
+                    },
+                );
+                b
+            })
             .role(gpui::Role::Button)
             .aria_label(name)
             .flex_none()
@@ -235,6 +250,7 @@ impl WorkspaceWindow {
                 if let Some(s) = tab_mut(cx, id).text_mut() {
                     s.format_folded = !expand;
                     s.reading.menu = None;
+                    this.remember_panel("markdown_format_folded", !expand, cx);
                     cx.notify();
                 }
             }))
@@ -481,7 +497,8 @@ impl WorkspaceWindow {
         let width = width / scale;
         let syntax = target.mode == ViewMode::Reading && width >= 135.;
         let actions = items();
-        let n = capacity(width, syntax, actions.len());
+        let fold = prefs(cx).show_toolbar_collapse_button;
+        let n = capacity(width, syntax, fold, actions.len());
         let mut group = row().flex_none().whitespace_nowrap();
         if syntax {
             let label = if syntax_width(width) > SLOT {
@@ -557,7 +574,7 @@ impl WorkspaceWindow {
                         .child(div().flex_1())
                         .child(group)
                         .child(div().flex_1())
-                        .child(self.format_handle(id, false, cx)),
+                        .when(fold, |r| r.child(self.format_handle(id, false, cx))),
                 )
                 .when(!live, |d| d.child(div().absolute().inset_0().occlude())),
         )

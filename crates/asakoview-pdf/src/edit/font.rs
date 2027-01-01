@@ -21,6 +21,9 @@ pub(super) struct Fonts<'a> {
     doc: FPDF_DOCUMENT,
     entries: Vec<(ID, Loaded)>,
     coverage: std::collections::BTreeSet<char>,
+    /// 页码每页不同，字面候选却相同。缓存候选和已加载字面的单位宽度，不按每个槽枚举系统字体。
+    candidates: HashMap<(String, bool), Vec<ID>>,
+    widths: HashMap<(ID, char), f64>,
 }
 pub(super) struct Loaded {
     pub handle: FPDF_FONT,
@@ -51,6 +54,7 @@ impl<'a> Fonts<'a> {
         b: &'a dyn PdfiumLibraryBindings,
         doc: FPDF_DOCUMENT,
         changes: impl Iterator<Item = &'s PageChanges>,
+        extra: impl IntoIterator<Item = char>,
     ) -> Self {
         // PDFium 保存时可能合并同名字体资源。若逐行从 CID 1 重新编号，第二行会套上
         // 第一行的 ToUnicode。整笔事务预收集唯一字符，使每个字面只加载一份 CID 字体。
@@ -62,6 +66,7 @@ impl<'a> Fonts<'a> {
                     .chain(c.replacements.iter().map(|r| &r.text))
             })
             .flat_map(|t| t.chars())
+            .chain(extra)
             .filter(|c| !c.is_control())
             .collect();
         Self {
@@ -69,44 +74,62 @@ impl<'a> Fonts<'a> {
             doc,
             entries: vec![],
             coverage,
+            candidates: Default::default(),
+            widths: Default::default(),
         }
     }
     /// 一行只使用能覆盖全行的真字面。缺字或禁止嵌入时换候选；绝不生成 .notdef 方框。
     pub fn line(&mut self, style: &PdfTextStyle, text: &str) -> Result<(&Loaded, f64)> {
         let db = database();
         let wanted = style.family.trim();
-        let mut candidates = vec![];
-        for f in db.faces() {
-            if f.style != Style::Normal || (f.weight.0 >= 600) != style.bold {
-                continue;
+        let key = (wanted.to_string(), style.bold);
+        let candidates = self
+            .candidates
+            .entry(key)
+            .or_insert_with(|| {
+                let mut candidates = vec![];
+                for f in db.faces() {
+                    if f.style != Style::Normal || (f.weight.0 >= 600) != style.bold {
+                        continue;
+                    }
+                    let named = |name: &str| {
+                        f.post_script_name.eq_ignore_ascii_case(name)
+                            || f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+                    };
+                    let Some(rank) = [
+                        wanted,
+                        "Microsoft YaHei",
+                        "SimSun",
+                        "SimHei",
+                        "LXGW WenKai GB",
+                        "Arial",
+                        "Noto Sans CJK SC",
+                        "Noto Sans SC",
+                        "DejaVu Sans",
+                    ]
+                    .iter()
+                    .position(|v| named(v)) else {
+                        continue;
+                    };
+                    candidates.push((
+                        rank,
+                        f.weight.0.abs_diff(if style.bold { 700 } else { 400 }),
+                        f.id,
+                    ));
+                }
+                candidates.sort_by_key(|v| (v.0, v.1));
+                candidates.into_iter().map(|(_, _, id)| id).collect()
+            })
+            .clone();
+        for &id in &candidates {
+            if let Some(at) = self.entries.iter().position(|(key, _)| *key == id)
+                && let Some(w) = text
+                    .chars()
+                    .map(|ch| self.widths.get(&(id, ch)).copied())
+                    .sum::<Option<f64>>()
+            {
+                return Ok((&self.entries[at].1, w * f64::from(style.size_pt)));
             }
-            let named = |name: &str| {
-                f.post_script_name.eq_ignore_ascii_case(name)
-                    || f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
-            };
-            let Some(rank) = [
-                wanted,
-                "Microsoft YaHei",
-                "SimSun",
-                "SimHei",
-                "LXGW WenKai GB",
-                "Arial",
-                "Noto Sans CJK SC",
-                "Noto Sans SC",
-                "DejaVu Sans",
-            ]
-            .iter()
-            .position(|v| named(v)) else {
-                continue;
-            };
-            candidates.push((
-                rank,
-                f.weight.0.abs_diff(if style.bold { 700 } else { 400 }),
-                f.id,
-            ));
-        }
-        candidates.sort_by_key(|v| (v.0, v.1));
-        for (_, _, id) in candidates {
             let Some(Some((index, advance))) = db.with_face_data(id, |data, index| {
                 let face = Face::parse(data, index).ok()?;
                 if !face.is_outline_embedding_allowed()
@@ -124,7 +147,10 @@ impl<'a> Fonts<'a> {
                     if gid.0 == 0 {
                         return None;
                     }
-                    width += f64::from(face.glyph_hor_advance(gid)?);
+                    let advance = f64::from(face.glyph_hor_advance(gid)?);
+                    self.widths
+                        .insert((id, ch), advance / f64::from(face.units_per_em()));
+                    width += advance;
                 }
                 width *= f64::from(style.size_pt) / f64::from(face.units_per_em());
                 if let Some(i) = self.entries.iter().position(|(key, f)| {
@@ -168,6 +194,29 @@ impl<'a> Fonts<'a> {
                 continue;
             };
             return Ok((&self.entries[index].1, advance));
+        }
+        // 只在失败路径区分「具体缺哪个字」与「有单字但没有可嵌入的整行字面」。
+        let missing = text
+            .chars()
+            .filter(|&ch| {
+                !candidates.iter().any(|&id| {
+                    db.with_face_data(id, |data, index| {
+                        Face::parse(data, index)
+                            .ok()
+                            .and_then(|f| f.glyph_index(ch))
+                            .is_some_and(|g| g.0 != 0)
+                    })
+                    .unwrap_or(false)
+                })
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if !missing.is_empty() {
+            let list = missing
+                .iter()
+                .map(|c| format!("‘{c}’ U+{:04X}", *c as u32))
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!("字体缺字：{list}")
         }
         anyhow::bail!(
             "找不到覆盖全部字符且允许子集嵌入的{}字体：{}",

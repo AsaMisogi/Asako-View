@@ -434,6 +434,9 @@ impl WorkspaceWindow {
                     pdf.clear_demand();
                 }
             }
+            for &id in &ids {
+                target.init_reader_fold(id, cx);
+            }
             // 跨窗先转移所有权，再把整批标签一次插入目标栏，避免分组成员遗漏。
             if let Some(s) = &mut target.split {
                 let i = d.pane.unwrap_or(s.active);

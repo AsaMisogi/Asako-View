@@ -1295,7 +1295,13 @@ impl WorkspaceWindow {
                     .child(excerpt),
             );
         }
-        list
+        self.side_list(
+            id,
+            list.track_scroll(&self.list.0.borrow().base_handle)
+                .min_w_0()
+                .h_full(),
+            cx,
+        )
     }
 }
 
@@ -1680,7 +1686,8 @@ mod persistence {
                     ch: '月',
                     bounds: Some(line),
                 }],
-            },
+            }
+            .into(),
         ));
         notes.commit(
             &s,

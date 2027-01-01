@@ -52,7 +52,6 @@ struct Floating {
 #[derive(Default)]
 pub(crate) struct ReadingBars {
     toolbar: Fold,
-    policy: Option<BarPolicy>,
     // 只保存已收起的标签；重新展开立即移除，由 HudState 的透明度负责整栏过渡。
     folds: HashMap<TabId, Fold>,
     // 默认扩展主页没有 TabId，用 None 表示它，绝不伪造一个文档标签。
@@ -74,6 +73,18 @@ impl TabEntry {
                 .pdf()
                 .is_some_and(|s| matches!(s.meta.kind, DocumentKind::Pdf | DocumentKind::Epub))
     }
+    /// 书籍的两种引擎共用初值。初始化不依赖当前是否处于提取文字模式；
+    /// 后者只暂停普通纸面 HUD，不是一次手动展开。
+    fn reader_fold(&self, c: &WindowPrefs) -> Option<(&'static str, bool)> {
+        if !self.has_reader_pages() {
+            return None;
+        }
+        if self.pdf().is_some_and(|s| s.meta.kind == DocumentKind::Pdf) {
+            Some(("pdf_hud_folded", c.pdf_hud_folded))
+        } else {
+            Some(("ebook_hud_folded", c.ebook_hud_folded))
+        }
+    }
     /// 只在悬浮阅读栏返回对应的偏好叶子，源文字继续使用固定状态栏。
     pub(crate) fn reader_pin(&self, c: &WindowPrefs) -> Option<(&'static str, bool)> {
         if self.native_book() {
@@ -88,6 +99,83 @@ impl TabEntry {
 }
 
 impl WorkspaceWindow {
+    /// 只从明确的手动操作入口写单叶，绝不遍历其他会话。全屏浮层和 F10 仅改变本次显示。
+    pub(crate) fn remember_panel(&self, key: &str, value: bool, cx: &mut Context<Self>) {
+        if !self.app_fullscreen() && !self.frame.bare {
+            set_pref_leaf(cx, key, value);
+            app(cx).save();
+        }
+    }
+    pub(crate) fn set_toolbar_folded(&mut self, folded: bool, cx: &mut Context<Self>) {
+        self.toolbar_folded = folded;
+        self.remember_panel("toolbar_folded", folded, cx);
+        cx.notify();
+    }
+    /// 仅限建窗、首次绑定工作区或显式导入备份。同步动画端点，避免首帧先展开再收起。
+    pub(crate) fn init_window_panels(&mut self, cx: &App) {
+        let c = self.preferences(cx);
+        self.toolbar_folded = c.toolbar_folded;
+        self.reading_bars.toolbar = Fold {
+            closed: anim::Tween::at(f32::from(c.toolbar_folded)),
+            ..Default::default()
+        };
+        self.side = c.sidebar_open;
+        self.drawer = match c.sidebar_panel {
+            config::SidebarPanel::Outline => 0,
+            config::SidebarPanel::Thumbnails => 1,
+            config::SidebarPanel::Annotations => 2,
+            config::SidebarPanel::Files => tree::DRAWER,
+        };
+        if let Some(id) = self.nav.reading() {
+            self.adapt_drawer(id, cx);
+        }
+        self.ui.drawer = anim::Tween::at(f32::from(self.side && !self.clean));
+    }
+    /// attach 同时覆盖后台恢复、分栏新签和引擎替换；移交 owner 时按新宿主初始化，
+    /// 不在 activate 或逐帧采样时重种，否则刚展开的标签会立刻被另一栏的选择盖掉。
+    pub(crate) fn init_reader_fold(&mut self, id: TabId, cx: &App) {
+        if let Some((_, folded)) = tab(cx, id).reader_fold(self.preferences(cx)) {
+            if folded {
+                self.reading_bars.folds.insert(id, Fold::default());
+            } else {
+                self.reading_bars.folds.remove(&id);
+            }
+        }
+    }
+    fn set_reader_folded(&mut self, id: TabId, folded: bool, cx: &mut Context<Self>) {
+        let Some((key, _)) = tab(cx, id).reader_fold(self.preferences(cx)) else {
+            return;
+        };
+        if folded {
+            self.hud_mut(id).cancel_bar_pulse();
+            self.reading_bars.folds.entry(id).or_default();
+        } else {
+            self.reading_bars.folds.remove(&id);
+        }
+        self.remember_panel(key, folded, cx);
+        cx.notify();
+    }
+    /// 右键勾选与动作共用此判据。源文字、浮动图片栏、PPT 均不能解除
+    /// 藏在背后的另一种栏的折叠；全屏也不能改普通窗口的折叠记忆。
+    pub(crate) fn folded_hud(&self, cx: &App) -> Option<TabId> {
+        let id = self.nav.reading()?;
+        let e = tab(cx, id);
+        let c = self.preferences(cx);
+        (!self.app_fullscreen()
+            && !self.frame.bare
+            && (self.hud_folded(id) && e.reader_pin(c).is_some()
+                || c.pictures.classic_bar && e.picture().is_some_and(|p| p.classic_folded())))
+        .then_some(id)
+    }
+    pub(crate) fn reopen_hud(&mut self, id: TabId, cx: &mut Context<Self>) {
+        if tab(cx, id).picture().is_some() {
+            self.fold_classic(id, false, cx);
+        } else {
+            self.set_reader_folded(id, false, cx);
+            // 菜单不在底边热区，自动策略下也应让用户立即看到已展开的栏。
+            self.pulse_tab(id, cx);
+        }
+    }
     fn normal_document(&self, cx: &App) -> bool {
         !self.nav.home
             && self.editing_pdf(cx).is_none()
@@ -135,9 +223,7 @@ impl WorkspaceWindow {
         if let Some(id) = self.nav.reading()
             && !self.editing_page(id, book_position::Host::Bar)
         {
-            self.hud_mut(id).cancel_bar_pulse();
-            self.reading_bars.folds.entry(id).or_default();
-            cx.notify();
+            self.set_reader_folded(id, true, cx);
         }
     }
     pub(crate) fn active_tools(&self, cx: &App) -> bool {
@@ -229,13 +315,7 @@ impl WorkspaceWindow {
         }
     }
     pub(super) fn sample_reading_bars(&mut self, frame: &mut anim::Frame, cx: &App) {
-        // 独立设置窗、工作区还原也会更新政策，不能让旧折叠锁遮住显式恢复。
-        let policy = self.preferences(cx).toolbar;
-        if self.reading_bars.policy.is_some_and(|old| old != policy) || policy == BarPolicy::Hidden
-        {
-            self.toolbar_folded = false;
-        }
-        self.reading_bars.policy = Some(policy);
+        // Hidden 和 F10 只暂停绘制，不是用户展开了栏。不要从政策或动画反推意图。
         let enabled = self.top_handle(cx);
         self.reading_bars
             .toolbar
@@ -456,8 +536,7 @@ impl WorkspaceWindow {
                     self.expand_handle(0, t.x + t.w / 2., a, true, cx)
                         .top(px(t.y + t.h + 6. + 7. * a))
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.toolbar_folded = false;
-                            cx.notify();
+                            v.set_toolbar_folded(false, cx);
                         })),
                 ),
             );
@@ -480,9 +559,8 @@ impl WorkspaceWindow {
                                 .bottom(px(6. + 7. * a))
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     v.focus_pane(id, w, cx);
-                                    if v.nav.reading() == Some(id)
-                                        && v.reading_bars.folds.remove(&id).is_some()
-                                    {
+                                    if v.nav.reading() == Some(id) && v.hud_folded(id) {
+                                        v.set_reader_folded(id, false, cx);
                                         // 点击把手本身就在热区，不延长一次额外的翻页计时。
                                         v.hud_pointer(w.mouse_position(), w, cx);
                                         cx.notify();

@@ -112,28 +112,9 @@ impl WorkspaceWindow {
         let mut any = false;
         for left in [true, false] {
             let step = if let Some(s) = e.pdf() {
-                let cmd = if s.source.active {
-                    direction(left, false)
-                } else {
-                    direction(
-                        left,
-                        s.spread.mode == PageLayoutMode::Double
-                            && s.spread.order == SpreadOrder::RightToLeft,
-                    )
-                };
-                let forward = cmd == Cmd::Next;
-                let can = if s.source.active {
-                    if forward {
-                        s.source.current() + 1 < s.meta.pages.len()
-                    } else {
-                        s.source.current() > 0
-                    }
-                } else {
-                    s.layout
-                        .offset_spread(s.current(), if forward { 1 } else { -1 })
-                        .is_some()
-                };
-                if !can {
+                let turns = s.page_turns();
+                let cmd = direction(left, turns.rtl);
+                if !turns.enabled[usize::from(cmd == Cmd::Next)] {
                     continue;
                 }
                 Step::Command(cmd)

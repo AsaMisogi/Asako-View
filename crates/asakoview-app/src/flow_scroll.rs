@@ -74,6 +74,7 @@ impl TabEntry {
     pub(crate) fn manual_scroll(&mut self) -> Option<&mut text_editor::Flow> {
         if let Some(s) = self.pdf_mut() {
             s.source.target = None;
+            s.source.destination = None;
         }
         let f = self.flow_mut()?;
         f.jump = None;

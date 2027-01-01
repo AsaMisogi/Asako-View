@@ -473,7 +473,13 @@ impl WorkspaceWindow {
             },
             ..Default::default()
         };
-        let available = spec.allocate_sides(side, kind, progress, tree, open);
+        // 页眉面板暂借左抽屉，不修改用户的抽屉开关或文件树宽度。纸张适配剩余空间。
+        let header = self.modal == Modal::PdfPanel(pdf_edit::Menu::Header) && reader.is_some();
+        if header {
+            spec.drawer = 410f32.min((width - tab_width - launcher - 200.).max(0.));
+        }
+        let available =
+            spec.allocate_sides(side, kind, progress, if header { None } else { tree }, open);
         let find = if available >= 565.
             && reader
                 .and_then(|i| tab(cx, i).find())

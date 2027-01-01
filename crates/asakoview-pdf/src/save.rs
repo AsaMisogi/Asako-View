@@ -84,6 +84,7 @@ pub(super) fn atomic(
         pages.entry(mark.annotation.page).or_default().push(mark);
     }
     let prefix = layer.prefix();
+    let mut headers = std::collections::BTreeMap::new();
     {
         let mut file = File::open(source)?;
         let mut reader = FPDF_FILEACCESS {
@@ -105,6 +106,8 @@ pub(super) fn atomic(
                 let page = b.FPDF_LoadPage(doc, i.try_into()?);
                 ensure!(!page.is_null(), "无法读取第 {} 页", i + 1);
                 let _page = Close(|| b.FPDF_ClosePage(page));
+                // 单独保存批注不能损坏原页的受管真字和规则。
+                headers.insert(i, crate::edit::header::scan(b, page, true)?);
                 replace_marks(b, page, &prefix, items)?;
             }
             write_document(b, doc, temp.as_file_mut(), 0)?;
@@ -117,7 +120,12 @@ pub(super) fn atomic(
             .context("临时 PDF 重开失败")?;
         ensure!(doc.pages().len() as usize == count, "回读页数不一致");
         for (&i, items) in &pages {
-            verify_marks(&doc.pages().get(i.try_into()?)?, i, &prefix, items)?;
+            let page = doc.pages().get(i.try_into()?)?;
+            verify_marks(&page, i, &prefix, items)?;
+            crate::edit::header::verify(
+                &headers[&i],
+                &crate::edit::header::scan(b, b.get_handle_from_page(&page), true)?,
+            )?;
         }
     }
     publish(temp.into_temp_path(), source, target, baseline, expected)

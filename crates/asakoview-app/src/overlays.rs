@@ -584,25 +584,71 @@ impl WorkspaceWindow {
                 }))
                 .child(self.editor(tr("页码"), cx));
         }
-        let label = p.label();
-        let text = if p.compact {
-            p.first.to_string()
-        } else {
-            label.clone()
+        // 只有中心注册跳页。两端是兄弟按钮（含禁用态），外壳只负责截住整组滚轮。
+        let arrow = |left: bool| {
+            let (cmd, hint, enabled) = p.step(left);
+            let name = if left {
+                "toolbar-page-left"
+            } else {
+                "toolbar-page-right"
+            };
+            let button = row()
+                .id((name, id))
+                .flex_none()
+                .w(px(26. * prefs(cx).ui_font_scale.max(1.)))
+                .h(px(26.))
+                .justify_center()
+                .rounded(px(6.))
+                .role(gpui::Role::Button)
+                .aria_label(hint)
+                .tooltip(move |_, cx| cx.new(|_| Tip::action(hint)).into())
+                .child(icon(if left { "prev" } else { "next" }, 15.))
+                .text_color(t.ink)
+                .when(!enabled, |b| b.text_color(t.muted).opacity(0.42))
+                .when(enabled, |b| {
+                    b.cursor_pointer()
+                        .hover(move |s| s.bg(t.soft).text_color(t.accent))
+                        .active(move |s| s.bg(t.line))
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            cx.stop_propagation();
+                            if v.nav.reading() == Some(id)
+                                && v.toolbar_page_live(cx)
+                                && v.modal == Modal::None
+                            {
+                                v.act(cmd, w, cx);
+                            }
+                        }))
+                });
+            #[cfg(all(test, windows))]
+            let button = book_position::probe(
+                button,
+                if left {
+                    book_position::Probe::Left
+                } else {
+                    book_position::Probe::Right
+                },
+            );
+            button
         };
-        let control = control.bg(t.chrome).border_color(t.line)
-            .text_color(t.ink).font_family(mono_family(cx)).text_size(ui_size(13.))
+        let label = p.label();
+        let middle = row().id(("toolbar-page-jump", id)).flex_1().min_w_0().h(px(26.))
+            .justify_center().rounded(px(6.)).whitespace_nowrap().overflow_hidden()
+            .font_family(mono_family(cx)).text_size(ui_size(13.))
             .cursor_pointer().role(gpui::Role::Button).aria_label(label.clone())
-            .hover(move |s| s.bg(t.soft).text_color(t.accent).border_color(mix(t.line, t.accent, 0.35)))
+            .hover(move |s| s.bg(t.soft))
             .active(move |s| s.bg(t.line))
-            .child(div().min_w_0().truncate().child(text))
+            .child(div().text_color(theme::readable(t.accent, t.chrome))
+                .child(if p.compact { p.first.to_string() } else { p.current() }))
+            .when(!p.compact, |r| r.child(div().text_color(t.muted).child(format!(" / {}",p.total()))))
             .tooltip(move |_, cx| {
                 let hint = if let Some(pos) = app(cx).sessions.get(&id).and_then(TabEntry::book_position) {
                     trf!("已读 {}% · 每约 600 个正文字符为一页。点击输入页码或 35% 跳转，滚轮翻页 · Ctrl+G",pos.percent)
-                } else { tr("点击输入页码，滚轮翻页|Ctrl+G").replace('|', " · ") };
+                } else if p.pictures() { tr("点击输入图片序号，滚轮翻图|Ctrl+G").replace('|', " · ") }
+                else { tr("点击输入页码，滚轮翻页|Ctrl+G").replace('|', " · ") };
                 cx.new(|_| Tip::text(format!("{label} · {hint}"))).into()
             })
             .on_click(cx.listener(move |v, _, w, cx| {
+                cx.stop_propagation();
                 if v.nav.reading() == Some(id) && v.toolbar_page_live(cx) {
                     v.act(Cmd::ToolbarGo, w, cx);
                 }
@@ -611,7 +657,13 @@ impl WorkspaceWindow {
                 r.relative().child(self.probe_exact(smoke::TOOLBAR_COUNTER))
             }));
         #[cfg(all(test, windows))]
-        let control = book_position::probe(control, 3);
+        let middle = book_position::probe(middle, book_position::Probe::Jump);
+        let control = control
+            .bg(t.chrome)
+            .border_color(t.line)
+            .when(p.arrows, |r| r.child(arrow(true)))
+            .child(middle)
+            .when(p.arrows, |r| r.child(arrow(false)));
         self.counter_events(id, Host::Toolbar, control, cx)
     }
 
@@ -663,8 +715,9 @@ impl WorkspaceWindow {
                 let entry = tab(cx, id);
                 let live = if host == Host::Toolbar {
                     this.toolbar_page_live(cx)
-                        && this.preferences(cx).show_toolbar_page_counter
-                        && entry.has_reader_pages()
+                        && this
+                            .toolbar_page(w.viewport_size().width.into(), cx)
+                            .is_some()
                 } else {
                     this.hud_interactive(id, cx)
                         || (entry.picture().is_some() && this.can_host_page(id, cx))
@@ -1183,6 +1236,8 @@ impl WorkspaceWindow {
                 Preference::BoundaryHint => "pictures.show_boundary_hint",
                 Preference::OutlineTicks => "show_scrollbar_outline_ticks",
                 Preference::HoverThumbnail => "pictures.hover_thumbnail",
+                Preference::ToolbarCollapseButton => "show_toolbar_collapse_button",
+                Preference::HudCollapseButton => "show_hud_collapse_button",
                 Preference::FullscreenHover => "fullscreen_bottom_bar_hover",
                 Preference::FitMargin => "pictures.fit_margin",
                 Preference::WindowShadow => "window_shadow",
@@ -1296,7 +1351,7 @@ impl WorkspaceWindow {
                 action(true, page, Cmd::Go, false, cx)
                     .map(|button| {
                         #[cfg(all(test, windows))]
-                        let button = book_position::probe(button, 0);
+                        let button = book_position::probe(button, book_position::Probe::Counter);
                         button
                     })
                     .id("hud-page")
@@ -1369,7 +1424,7 @@ impl WorkspaceWindow {
                 )
                 .map(|button| {
                     #[cfg(all(test, windows))]
-                    let button = book_position::probe(button, 1);
+                    let button = book_position::probe(button, book_position::Probe::Zoom);
                     button
                 })
                 .id("hud-scale")
@@ -1482,11 +1537,15 @@ impl WorkspaceWindow {
                     .w(px(slot))
                     .map(|button| {
                         #[cfg(all(test, windows))]
-                        let button = book_position::probe(button, 4);
+                        let button = book_position::probe(button, book_position::Probe::Lock);
                         button
                     }),
                 );
             }
+        }
+        // 先构造锁，再决定是否绘制收起，避免隐藏收起时把锁一起吞掉。
+        if !c.show_hud_collapse_button {
+            return pill;
         }
         pill.child(
             self.button_in(
@@ -1499,7 +1558,10 @@ impl WorkspaceWindow {
             .w(px(slot))
             .map(|b| {
                 #[cfg(all(test, windows))]
-                let b = window::native_tests::immersive::reading::probe(b, id);
+                let b = window::native_tests::immersive::reading::probe(
+                    book_position::probe(b, book_position::Probe::ReaderFold),
+                    id,
+                );
                 b
             })
             .map(smoke_ui!(app(cx).isolated(), |r| {
@@ -1649,7 +1711,9 @@ impl WorkspaceWindow {
         {
             pill = pill.child(sep()).child(action);
         }
-        if (reader && !editing) || (!reader && !tiny) {
+        // PPT、沉浸胶囊没有锁；尾部为空时分隔线也不占位。
+        let has_tail = prefs(cx).show_hud_collapse_button || reader && !self.app_fullscreen();
+        if has_tail && ((reader && !editing) || (!reader && !tiny)) {
             pill = self.reader_tail(pill.when(width >= 110., |d| d.child(sep())), id, slot, cx);
         }
         row()
@@ -2529,6 +2593,11 @@ impl WorkspaceWindow {
                     cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
                         cx.stop_propagation();
                         this.dismissed_press.set(Some(e.button));
+                        if this.modal == Modal::PdfPanel(pdf_edit::Menu::Header)
+                            && this.field.is_composing()
+                        {
+                            return;
+                        }
                         if matches!(
                             this.modal,
                             Modal::Bars(_) | Modal::Recent(_) | Modal::Tab(..)
@@ -2745,7 +2814,7 @@ impl WorkspaceWindow {
                         .map(|button| {
                             #[cfg(all(test, windows))]
                             let button = if z == 125 {
-                                book_position::probe(button, 2)
+                                book_position::probe(button, book_position::Probe::ZoomChoice)
                             } else {
                                 button
                             };

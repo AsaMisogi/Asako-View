@@ -26,9 +26,14 @@ fn warning(reader: &Reader, page: usize) -> Option<&'static str> {
 }
 impl WorkspaceWindow {
     pub(crate) fn toggle_notes(&mut self, id: TabId, cx: &mut Cx) {
+        // 源文字或沉浸全屏不承载备注，不把临时隐藏当成关闭。
+        if self.app_fullscreen() || self.deck_bar(id, cx).is_none() {
+            return;
+        }
         if let Some(deck) = edit(cx, id).deck.as_mut() {
-            deck.open = !deck.open;
-            deck.selection = Default::default();
+            let open = !deck.open;
+            deck.restore_notes(open);
+            self.remember_panel("presentation_notes_open", open, cx);
             cx.notify();
         }
     }
@@ -93,14 +98,20 @@ impl WorkspaceWindow {
         }
         buttons
     }
-    pub fn deck_reader(&self, id: TabId, v: &ViewportState, cx: &Cx) -> Div {
+    pub fn deck_reader(
+        &self,
+        id: TabId,
+        v: &ViewportState,
+        w: &Window,
+        cx: &Cx,
+    ) -> gpui::AnyElement {
         let s = doc(cx, id);
         let page = s.current_at(v);
         let count = s.meta.pages.len();
         let progress = format!("{} / {count}", page + 1);
-        let mut paper = self.reader(id, v, cx);
+        let mut paper = self.reader(id, v, w, cx);
         if self.app_fullscreen() {
-            return paper;
+            return paper.into_any_element();
         }
         // 备注栏折叠、隐藏或分屏时也能对照课件页码。浮条占用底边时才让开，
         // 没有额外命中层，拖动画布经过读数不会被截断。
@@ -124,10 +135,10 @@ impl WorkspaceWindow {
         }
         let open = self.frame.open();
         if open == 0. {
-            return paper;
+            return paper.into_any_element();
         }
         let Some(reader) = self.deck_bar(id, cx) else {
-            return paper;
+            return paper.into_any_element();
         };
         let t = theme(cx);
         let slide = &reader.copy.info.slides[page];
@@ -234,6 +245,11 @@ impl WorkspaceWindow {
             .child(
                 row()
                     .id(("speaker", id))
+                    .map(|b| {
+                        #[cfg(all(test, windows))]
+                        let b = book_position::probe(b, book_position::Probe::Speaker);
+                        b
+                    })
                     .relative()
                     .map(smoke_ui!(app(cx).isolated(), |r| r
                         .child(self.probe_exact(smoke::SPEAKER))))
@@ -296,22 +312,25 @@ impl WorkspaceWindow {
             .child(bar);
         let t = reading_theme(cx);
         if reader.open && !has {
-            return content.child(
-                div()
-                    .h(px(NOTES * open))
-                    .opacity(open)
-                    .flex_none()
-                    .bg(t.surface)
-                    .px_4()
-                    .py_2()
-                    .child(tr("本页无备注")),
-            );
+            return content
+                .child(
+                    div()
+                        .h(px(NOTES * open))
+                        .opacity(open)
+                        .flex_none()
+                        .bg(t.surface)
+                        .px_4()
+                        .py_2()
+                        .child(tr("本页无备注")),
+                )
+                .into_any_element();
         }
         if reader.open {
             let Selection {
                 page: p,
                 anchor: a,
                 head: b,
+                ..
             } = reader.selection;
             let range = a.min(b)..a.max(b);
             let selected = p == page && a != b && notes.get(range.clone()).is_some();
@@ -363,7 +382,12 @@ impl WorkspaceWindow {
                                 } else {
                                     (index, index)
                                 };
-                                d.selection = Selection { page, anchor, head };
+                                d.selection = Selection {
+                                    page,
+                                    anchor,
+                                    head,
+                                    focused: true,
+                                };
                                 cx.notify();
                                 cx.stop_propagation()
                             }
@@ -383,6 +407,6 @@ impl WorkspaceWindow {
                     .child(text),
             )
         }
-        content
+        content.into_any_element()
     }
 }

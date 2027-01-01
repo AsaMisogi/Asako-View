@@ -23,6 +23,7 @@ pub struct CopyInfo {
 }
 #[derive(Default)]
 struct Selection {
+    focused: bool,
     page: usize,
     anchor: usize,
     head: usize,
@@ -36,10 +37,10 @@ pub struct Reader {
     lo: bool,
 }
 impl Reader {
-    pub fn new(copy: Arc<CopyInfo>) -> Self {
+    pub fn new(copy: Arc<CopyInfo>, open: bool) -> Self {
         Self {
             copy,
-            open: false,
+            open,
             busy: false,
             selection: Default::default(),
             ppt: Mode::PowerPoint.available(),
@@ -54,14 +55,22 @@ impl Reader {
             .iter()
             .position(|s| !s.notes.is_empty())
     }
+    pub(crate) fn restore_notes(&mut self, open: bool) {
+        self.open = open;
+        self.clear_selection();
+    }
     pub fn clear_selection(&mut self) {
         self.selection = Selection::default()
+    }
+    pub(crate) fn notes_focused(&self, page: usize) -> bool {
+        self.open && self.selection.focused && self.selection.page == page
     }
     pub fn selected(&self, page: usize) -> Option<String> {
         let Selection {
             page: p,
             anchor: a,
             head: b,
+            ..
         } = self.selection;
         if self.open && p == page && a != b {
             Some(
@@ -367,8 +376,7 @@ impl WorkspaceWindow {
                 let zoom_state = std::mem::take(&mut s.zoom_state);
                 let dims = s.dimensions;
                 let visible = s.visible;
-                let mut deck = Reader::new(copy);
-                deck.open = s.deck.as_ref().unwrap().open;
+                let deck = Reader::new(copy, s.deck.as_ref().unwrap().open);
                 let generation = s.search_generation.wrapping_add(1);
                 s.invalidate_content();
                 let mut new =

@@ -619,6 +619,7 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 恢复看图默认值	恢復看圖預設值	Reset viewer	既定に戻す
 文件夹排序	資料夾排序	Folder sort	並べ替え
 时间按修改日期。点击按键再按新组合，退格清空，Esc 取消。	時間按修改日期。點選按鍵再按新組合，退格清空，Esc 取消。	Date uses last modified. Click a shortcut to reassign. Backspace clears, Esc cancels.	日時は更新日時です。クリックしてキーを設定。Backspace で解除、Esc で中止。
+点击输入图片序号，滚轮翻图|Ctrl+G	點擊輸入圖片序號，滾輪翻圖|Ctrl+G	Click to enter an image number, scroll to change images|Ctrl+G	クリックして画像番号を入力、ホイールで画像を切り替え|Ctrl+G
 上一张	上一張	Previous image	前の画像
 下一张	下一張	Next image	次の画像
 请按键…	請按鍵…	Press keys…	キーを押す…
@@ -758,6 +759,8 @@ Word 请另存为 .docx，Excel 请另存为 .xlsx	Word 請另存為 .docx，Exc
 本书没有目录	本書沒有目錄	No table of contents	目次はありません
 可以使用缩略图快速翻页	可以使用縮圖快速翻頁	Navigate with thumbnails instead	サムネイルから移動できます
 跳到第 {} 页	跳到第 {} 頁	Go to page {}	{} ページへ
+跳转至第 {} 页	跳轉至第 {} 頁	Go to page {}	{} ページへ移動
+跳转至第 {} 页（目录页码）	跳轉至第 {} 頁（目錄頁碼）	Go to page {} (table of contents)	{} ページへ移動（目次のページ番号）
 文档大纲	文件大綱	Outline	アウトライン
 未找到章节或符号	未找到章節或符號	No headings or symbols	見出しやシンボルがありません
 再打开一个文档或图片标签，就能左右对照	再開啟一個文件或圖片標籤，就能左右對照	Open another document or image to compare side by side	別の文書か画像を開くと並べて表示できます
@@ -2426,8 +2429,77 @@ Office 文件结构校验失败	Office 檔案結構驗證失敗	Office package v
 保留救援副本并退出	保留救援副本並退出	Keep recovery copy and quit	救済コピーを残して終了
 分页标注 {} 本 · 流式标注 {} 本	分頁標註 {} 本 · 流式標註 {} 本	Paginated: {} annotated books · Reflow: {} annotated books	ページ注釈 {} 冊 · リフロー注釈 {} 冊
 分页标注 {} 本 · 保留本机流式标注	分頁標註 {} 本 · 保留本機流式標註	Paginated: {} annotated books · Local reflow annotations preserved	ページ注釈 {} 冊 · 端末のリフロー注釈は維持
-在顶部工具栏显示 PDF 和电子书页码	在頂部工具列顯示 PDF 和電子書頁碼	Show PDF and e-book page numbers in the toolbar	上部ツールバーに PDF と電子書籍のページ番号を表示
+在顶部工具栏显示页码和翻页箭头	在頂部工具列顯示頁碼和翻頁箭頭	Show page numbers and navigation arrows in the top toolbar	上部ツールバーにページ番号と移動矢印を表示
+关闭后隐藏顶部工具栏和 Markdown 格式栏的收起箭头。	關閉後隱藏頂部工具列和 Markdown 格式列的收合箭頭。	Turn off to hide the collapse arrows on the toolbar and Markdown formatting bar.	オフにすると上部ツールバーと Markdown 書式バーの折りたたみ矢印を非表示にします。
+关闭后隐藏底部阅读栏和图片栏的收起按钮。	關閉後隱藏底部閱讀欄和圖片欄的收合按鈕。	Turn off to hide the collapse buttons on the reading and image bars.	オフにすると下部の読書バーと画像バーの折りたたみボタンを非表示にします。
+显示上方工具栏收起按钮	顯示上方工具列收合按鈕	Show the top toolbar collapse button	上部ツールバーの折りたたみボタンを表示
+显示下方工具栏收起按钮	顯示下方工具列收合按鈕	Show the bottom toolbar collapse button	下部ツールバーの折りたたみボタンを表示
+收起 Markdown 格式栏	收合 Markdown 格式列	Collapse the Markdown formatting bar	Markdown 書式バーを折りたたむ
+收起 PDF 底栏	收合 PDF 底欄	Collapse the PDF reading bar	PDF の下部バーを折りたたむ
+收起电子书底栏	收合電子書底欄	Collapse the e-book reading bar	電子書籍の下部バーを折りたたむ
+展开文档侧边栏	展開文件側邊欄	Open the document sidebar	文書サイドバーを開く
+上次选择的侧边栏面板	上次選擇的側邊欄面板	Last selected sidebar panel	最後に選んだサイドバーパネル
+展开演讲者备注	展開演講者備註	Show speaker notes	発表者ノートを開く
+收起图片经典底栏	收合圖片經典底欄	Collapse the classic image bar	画像のクラシックバーを折りたたむ
+展开图片胶片条	展開圖片膠卷列	Show the image filmstrip	フィルムストリップを開く
+展开图片图层面板	展開圖片圖層面板	Show the image layers panel	画像のレイヤーパネルを開く
+收起图片编辑侧栏	收合圖片編輯側欄	Collapse the image editor sidebar	画像編集のサイドバーを折りたたむ
+收起批处理侧栏	收合批次處理側欄	Collapse the batch editor sidebar	一括編集のサイドバーを折りたたむ
 锁定 PDF 底栏	鎖定 PDF 底欄	Pin PDF reading bar	PDF の下部バーを固定
 锁定电子书底栏	鎖定電子書底欄	Pin e-book reading bar	電子書籍の下部バーを固定
 取消锁定底栏	取消鎖定底欄	Unpin reading bar	下部バーの固定を解除
 设置已指定底栏始终显示	設定已指定底欄永遠顯示	The reading bar is set to always show in Settings	設定で下部バーを常に表示するように指定されています
+移至第 {} 页	移至第 {} 頁	Move to page {}	{} ページに移動
+缩小缩略图	縮小縮圖	Smaller thumbnails	サムネイルを縮小
+放大缩略图	放大縮圖	Larger thumbnails	サムネイルを拡大
+复位	重設	Reset	リセット
+恢复缩略图大小	還原縮圖大小	Reset thumbnail size	サムネイルのサイズを戻す
+不能编辑加密 PDF	無法編輯加密 PDF	Encrypted PDFs cannot be edited	暗号化された PDF は編集できません
+文档禁止修改	文件禁止修改	This PDF does not allow changes	この PDF は変更できません
+不能修改已签名文档	無法修改已簽署文件	Digitally signed PDFs cannot be edited	署名済みの PDF は編集できません
+页眉和页脚…	頁首與頁尾…	Headers and footers…	ヘッダーとフッター…
+页眉和页脚	頁首與頁尾	Headers and footers	ヘッダーとフッター
+正在检查已有页眉和页脚…	正在檢查現有頁首與頁尾…	Checking existing headers and footers…	既存のヘッダーとフッターを確認中…
+页眉	頁首	Header	ヘッダー
+页脚	頁尾	Footer	フッター
+总页数	總頁數	Pages	総ページ数
+编号页数	編號頁數	Count	対象数
+原件文件名	原件檔名	Original filename	元のファイル名
+日期	日期	Date	日付
+冻结本地日期	固定本機日期	Fixed local date	固定した現地日付
+第 {} 页 / 共 {} 页	第 {} 頁 / 共 {} 頁	Page {} of {}	{} / {} ページ
+全部页面	全部頁面	All pages	全ページ
+自定义范围	自訂範圍	Custom range	範囲指定
+跳过首页	略過首頁	Skip first	先頭を除外
+起始页码	起始頁碼	Start at	開始番号
+页边距 (mm)	邊界 (mm)	Margins (mm)	余白 (mm)
+上	上	Top	上
+下	下	Bottom	下
+左	左	Left	左
+右	右	Right	右
+移除本应用添加的页眉和页脚	移除此應用程式加入的頁首與頁尾	Remove headers and footers added by this app	このアプリで追加したヘッダーとフッターを削除
+影响 {} 页	影響 {} 頁	{} pages affected	対象：{} ページ
+上一受影响页	上一個受影響頁面	Previous affected page	前の対象ページ
+下一受影响页	下一個受影響頁面	Next affected page	次の対象ページ
+沿用文档页码	沿用文件頁碼	Keep document numbering	文書の番号を維持
+按导出顺序重新编号	依匯出順序重新編號	Renumber in export order	出力順に番号を振り直す
+请输入页眉或页脚	請輸入頁首或頁尾	Enter a header or footer	ヘッダーまたはフッターを入力してください
+页码范围无效，请输入如 1-3,5	頁碼範圍無效，請輸入如 1-3,5	Invalid range. Try 1-3,5.	範囲が無効です。例：1-3,5
+未选中任何页面	未選取任何頁面	No pages selected	対象ページがありません
+起始页码须为非负整数	起始頁碼須為非負整數	Enter a non-negative starting number	開始番号は 0 以上の整数にしてください
+字号须为 4–144 pt	字級須為 4–144 pt	Enter a size from 4 to 144 pt	サイズは 4～144 pt です
+不透明度须为 0–100%	不透明度須為 0–100%	Enter an opacity from 0 to 100%	不透明度は 0～100% です
+边距须为 0–1000 mm	邊界須為 0–1000 mm	Enter margins from 0 to 1000 mm	余白は 0～1000 mm です
+请填写字体名称	請填寫字型名稱	Enter a font family	フォント名を入力してください
+页码或规则长度超限	頁碼或規則長度超限	Page number or rule is too long	番号または設定が上限を超えています
+仅支持单行，每槽最多 2048 字节	僅支援單行，每格最多 2048 位元組	One line, up to 2048 bytes per field	各欄は 1 行、2048 バイトまでです
+不支持的变量：{}	不支援的變數：{}	Unsupported variable: {}	未対応の変数：{}
+第 {} 页文字越界或重叠，请缩小字号或边距	第 {} 頁文字超出或重疊，請縮小字級或邊界	Text overlaps or overflows on page {}. Reduce size or margins.	{} ページで文字が重なるか、はみ出します。サイズや余白を小さくしてください
+文档已修改，请重新打开面板	文件已修改，請重新開啟面板	Document changed. Reopen the panel.	文書が変更されました。パネルを開き直してください
+页眉和页脚范围越界	頁首與頁尾範圍超出頁數	Header or footer range is out of bounds	ヘッダーまたはフッターの範囲が無効です
+存在多套页眉和页脚规则，不能自动合并	有多組頁首與頁尾規則，無法自動合併	Multiple header and footer rules cannot be merged automatically	複数のヘッダーとフッター設定は自動統合できません
+导入页已有页眉和页脚	匯入頁已有頁首與頁尾	Imported pages have headers and footers	読み込むページにヘッダーとフッターがあります
+导入后将按当前文档的规则替换或移除这些内容。	匯入後將依目前文件的規則取代或移除這些內容。	Importing will replace or remove them according to the current document’s settings.	現在の文書の設定で置き換え、または削除されます。
+继续导入	繼續匯入	Continue import	読み込みを続行
+第 {} 页槽位 {} 无法嵌入：{}	第 {} 頁欄位 {} 無法嵌入：{}	Page {}, field {}: cannot embed {}	{} ページの欄 {} に埋め込めません：{}
+无法读取页眉和页脚规则	無法讀取頁首與頁尾規則	Could not read header and footer settings	ヘッダーとフッターの設定を読み取れません

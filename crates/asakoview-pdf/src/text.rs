@@ -3,12 +3,12 @@ use anyhow::{Result, ensure};
 use asakoview_core::{CharBox, PageMetrics, PageText, SearchMatch, TextRect, viewport::Rotation};
 use pdfium_render::prelude::*;
 
-struct PageSpace {
+pub(crate) struct PageSpace {
     crop: PdfRect,
     rotation: Rotation,
 }
 impl PageSpace {
-    fn new(page: &PdfPage<'_>) -> Result<Self> {
+    pub(crate) fn new(page: &PdfPage<'_>) -> Result<Self> {
         let rotation = match page.rotation()? {
             PdfPageRenderRotation::None => Rotation::R0,
             PdfPageRenderRotation::Degrees90 => Rotation::R90,
@@ -20,7 +20,18 @@ impl PageSpace {
             rotation,
         })
     }
-    fn rect(&self, r: PdfRect) -> TextRect {
+    /// /XYZ 的 null 表示保留此轴而不是 0。原页横放后纵轴来自 PDF 的 x，
+    /// 此时缺 x 就按普通跳页处理，不用 y 或整页高度猜一个错误位置。
+    pub(crate) fn destination_top(&self, x: Option<f32>, y: Option<f32>) -> Option<f64> {
+        let (top, height) = match self.rotation {
+            Rotation::R0 => (self.crop.top().value - y?, self.crop.height()),
+            Rotation::R90 => (x? - self.crop.left().value, self.crop.width()),
+            Rotation::R180 => (y? - self.crop.bottom().value, self.crop.height()),
+            Rotation::R270 => (self.crop.right().value - x?, self.crop.width()),
+        };
+        (top.is_finite() && height.value > 0.).then(|| top.clamp(0., height.value) as f64)
+    }
+    pub(crate) fn rect(&self, r: PdfRect) -> TextRect {
         let rect = TextRect {
             x: (r.left().value - self.crop.left().value).into(),
             y: (self.crop.top().value - r.top().value).into(),

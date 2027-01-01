@@ -195,7 +195,7 @@ impl WorkspaceWindow {
                     | Modal::Group(_)
                     | Modal::Palette
                     | Modal::Search
-                    | Modal::PdfPanel(pdf_edit::Menu::Export)
+                    | Modal::PdfPanel(pdf_edit::Menu::Export | pdf_edit::Menu::Header)
                     | Modal::Note(_)
                     | Modal::FlowNote(_)
                     | Modal::PictureParam
@@ -475,6 +475,7 @@ impl DocumentSession {
         if self.source.active {
             let first = self.search.hits.partition_point(|h| h.page < page);
             self.source.target = Some((page, self.search.index.saturating_sub(first)));
+            self.source.destination = Some(page);
             self.source.flow.scroll(page);
             self.jump(page);
             return;

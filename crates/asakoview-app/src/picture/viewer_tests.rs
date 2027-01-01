@@ -113,6 +113,19 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
             draw(w, cx);
         })
     };
+    // 面板自己的关闭入口和工具栏必须写同一叶，换到无图层页只暂停显示。
+    ensure!(
+        cx.update(
+            |cx| app(cx).config.pictures.layers_open && app(cx).config.pictures.filmstrip_open
+        )
+    );
+    tap(
+        cx,
+        book_position::test_button(book_position::Probe::LayersClose)?,
+    )?;
+    ensure!(cx.update(|cx| !app(cx).config.pictures.layers_open));
+    reader.update(cx, |v, w, cx| v.act(Cmd::PictureTool(Tool::Layers), w, cx))?;
+    handle.update(cx, |_, w, cx| draw(w, cx))?;
     tap(cx, eye)?;
     wait(cx, |p| {
         p.assets[&p.path].psd.as_ref().unwrap().preview.is_some()
@@ -220,6 +233,24 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
     wait(cx, |p| p.path.ends_with("02.png") && !p.has_layers())
         .await
         .context("点击胶片切换到单层图")?;
+    ensure!(cx.update(|cx| app(cx).config.pictures.layers_open));
+    // 经典底栏、胶片和图层都应从重载配置初始化；旧签停留在无图层的 PNG。
+    let path = tmp.path().join("图片设置.toml");
+    let new_id = reader.update(cx, |v, w, cx| -> Result<_> {
+        v.act(Cmd::DismissHud, w, cx);
+        app(cx).config.save(&path)?;
+        state(cx).config = AppConfig::load(&path)?;
+        v.open_gallery(vec![file.to_string_lossy().into_owned()], 1, w, cx)?;
+        let new_id = v.nav.reading().unwrap();
+        let p = pic(cx, new_id);
+        ensure!(p.bar_folded && p.bar_open.value() == 0. && p.filmstrip.open && p.layers.open);
+        ensure!(!pic(cx, id).layers_open());
+        Ok(new_id)
+    })??;
+    handle.update(cx, |_, w, cx| draw(w, cx))?;
+    ensure!(reader.update(cx, |v, _, _| v.chrome.reader.bottom == 0.)?);
+    reader.update(cx, |v, _, cx| v.fold_classic(new_id, false, cx))?;
+    ensure!(cx.update(|cx| pic(cx, id).bar_folded && !app(cx).config.pictures.classic_bar_folded));
     Ok(())
 }
 

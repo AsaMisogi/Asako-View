@@ -359,16 +359,46 @@ impl TabEntry {
     }
 }
 
-/// 当前页的宽度不能影响左侧工具装箱。按总页位数和模式预留最宽一组，封面也不缩槽。
+/// 可点击性取决于下一次命令的目标，而不是动画中途的可见页。
+/// 数组按逻辑顺序存储（上一组、下一组），仅在绘制左右按钮时映射 RTL。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Turns {
+    pub rtl: bool,
+    pub enabled: [bool; 2],
+}
+impl Turns {
+    fn single(current: usize, total: usize) -> Self {
+        Self {
+            rtl: false,
+            enabled: [current > 1, current < total],
+        }
+    }
+}
+impl DocumentSession {
+    /// 纸面和画布边缘共用跨页判界；提取文字无论背后如何排版都只走一个源页。
+    pub(crate) fn page_turns(&self) -> Turns {
+        if self.source.active {
+            return Turns::single(self.source.current() + 1, self.meta.pages.len());
+        }
+        Turns {
+            rtl: self.spread.mode == PageLayoutMode::Double
+                && self.spread.order == SpreadOrder::RightToLeft,
+            enabled: [-1, 1].map(|step| self.layout.offset_spread(self.current(), step).is_some()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ToolbarPage {
     pub id: TabId,
     pub first: usize,
     last: usize,
     total: usize,
-    native: bool,
+    route: Route,
+    turns: Turns,
     pub width: f32,
     pub compact: bool,
+    pub arrows: bool,
     inline: bool,
 }
 impl ToolbarPage {
@@ -376,66 +406,104 @@ impl ToolbarPage {
         id: TabId,
         pages: (usize, usize),
         total: usize,
-        native: bool,
-        double: bool,
-        width: f32,
+        route: Route,
+        turns: Turns,
+        available: f32,
         scale: f32,
     ) -> Self {
         let (first, last) = pages;
         let digits = total.max(1).ilog10() as f32 + 1.;
-        let chars = 3.
-            + 2. * digits
-            + if double {
-                digits + 1.
-            } else if native {
-                3.
-            } else {
-                0.
-            };
-        let full = (16. + 8.5 * chars).max(76.);
-        // 窄到只剩核心命令和「更多」才省略总数。极窄时仍保留点击目标，输入框改挂浮层。
-        let room = (width - 36. - 16.) / scale;
-        let compact = room < full + 192.;
-        let slot = if compact {
-            (16. + 8.5 * digits).max(44.)
-        } else {
-            full
+        // 按总数位数而非当前读数装箱。可能双页的文档始终留出最宽跨页，
+        // 封面、末页和 9→10 的变化不应把后面的命令挤进或挤出「更多」。
+        let extra = match route {
+            Route::Paper | Route::Pictures if total > 1 => digits + 1.,
+            Route::Book => 3.,
+            _ => 0.,
         };
+        let full = (16. + 8.5 * (3. + 2. * digits + extra)).max(76.);
+        let small = (16. + 8.5 * digits).max(44.);
+        // 16 为工具栏内边距，6 为左组与读数间距。先缩为起页，最后才撤掉两侧箭头。
+        let room = (available - 16. - 6.) / scale;
+        let compact = room < full + 52. + 192.;
+        let arrows = room >= small + 52. + 148.;
+        let slot = if compact { small } else { full } + if arrows { 52. } else { 0. };
         let slot = slot.min((room - 40.).max(30.));
         Self {
             id,
             first,
             last,
             total,
-            native,
+            route,
+            turns,
             width: (slot * scale).ceil(),
             compact,
-            inline: slot >= 60.,
+            arrows,
+            inline: slot >= 60. && arrows,
         }
     }
-    pub fn label(self) -> String {
-        let page = if self.last > self.first {
+    pub fn pictures(self) -> bool {
+        self.route == Route::Pictures
+    }
+    pub fn step(self, left: bool) -> (Cmd, &'static str, bool) {
+        let forward = left == self.turns.rtl;
+        let cmd = if self.route == Route::Book {
+            Cmd::BookStep(if forward { 1 } else { -1 })
+        } else if forward {
+            Cmd::Next
+        } else {
+            Cmd::Prev
+        };
+        let hint = match (self.pictures(), forward) {
+            (true, true) => tr("下一张"),
+            (true, false) => tr("上一张"),
+            (false, true) => tr("下一页"),
+            (false, false) => tr("上一页"),
+        };
+        (cmd, hint, self.turns.enabled[usize::from(forward)])
+    }
+    pub fn current(self) -> String {
+        if self.last > self.first {
             format!("{}–{}", self.first, self.last)
         } else {
             self.first.to_string()
-        };
-        let total = if self.native {
+        }
+    }
+    pub fn total(self) -> String {
+        if self.route == Route::Book {
             trf!("约 {}", self.total)
         } else {
             self.total.to_string()
-        };
-        format!("{page} / {total}")
+        }
+    }
+    pub fn label(self) -> String {
+        format!("{} / {}", self.current(), self.total())
     }
 }
 impl WorkspaceWindow {
-    /// HUD 的 page 是本帧已采样的零基跨页起点（也包括拖拽插值），不是翻页动画的目标。
-    /// 提取文字直接读虚拟列表的源页，不借用背后纸面的双页设置。
+    /// 装箱和跳页宿主校验必须扣掉同一个尾键预算。全屏退出和格式恢复不是收起键。
+    pub(crate) fn toolbar_tail_width(&self, cx: &App) -> f32 {
+        let c = self.preferences(cx);
+        let end = if self.app_fullscreen() || c.show_toolbar_collapse_button {
+            30. + 6.
+        } else {
+            0.
+        };
+        let format = self
+            .nav
+            .reading()
+            .is_some_and(|id| self.format_reopen(id, cx));
+        end + if format {
+            84. * c.ui_font_scale + 6.
+        } else {
+            0.
+        }
+    }
+    /// 只给真实的页序提供跳转。PPT 和图片能翻页，但没有 PDF 的底栏锁。
     pub(crate) fn toolbar_page(&self, width: f32, cx: &App) -> Option<ToolbarPage> {
         let c = self.preferences(cx);
         let id = self.nav.reading()?;
         let e = app(cx).sessions.get(&id)?;
         if !c.show_toolbar_page_counter
-            || !e.has_reader_pages()
             || self.opening.visible()
             || self.editing_pdf(cx).is_some()
             || e.text().is_some_and(|s| s.reading.viewing())
@@ -443,38 +511,51 @@ impl WorkspaceWindow {
             return None;
         }
         let sampled = self.sampled_page(id);
-        let (first, last, total, double) = if let Some(s) = e.pdf() {
+        let (pages, total, route, turns) = if let Some(s) = e.pdf() {
             let total = s.meta.pages.len();
-            if total == 0 {
+            if total == 0
+                || !matches!(
+                    s.meta.kind,
+                    DocumentKind::Pdf | DocumentKind::Epub | DocumentKind::Presentation
+                )
+            {
                 return None;
             }
             if s.source.active {
                 let n = s.source.current() + 1;
-                (n, n, total, false)
+                ((n, n), total, Route::Extract, s.page_turns())
             } else {
                 let p = sampled
                     .unwrap_or_else(|| s.current_at(&s.displayed()))
                     .min(total - 1);
                 let pages = s.layout.spread_range(p);
                 (
-                    pages.start + 1,
-                    pages.end,
+                    (pages.start + 1, pages.end),
                     total,
-                    s.spread.mode == PageLayoutMode::Double,
+                    Route::Paper,
+                    s.page_turns(),
                 )
             }
+        } else if let Some(pic) = e.picture() {
+            let (pages, total, turns) = pic.toolbar_pages()?;
+            (pages, total, Route::Pictures, turns)
         } else {
-            let total = e.text()?.file.borrow().book_index.as_ref()?.pages();
-            let n = sampled.map_or_else(|| e.book_position().map_or(1, |p| p.current), |p| p + 1);
-            (n, n, total, false)
+            let pos = e.book_position()?;
+            let n = sampled.map_or(pos.current, |p| (p + 1).min(pos.total));
+            (
+                (n, n),
+                pos.total,
+                Route::Book,
+                Turns::single(pos.current, pos.total),
+            )
         };
         Some(ToolbarPage::layout(
             id,
-            (first, last),
+            pages,
             total,
-            e.native_book(),
-            double,
-            width,
+            route,
+            turns,
+            width - self.toolbar_tail_width(cx),
             c.ui_font_scale.max(1.),
         ))
     }
@@ -495,28 +576,34 @@ impl WorkspaceWindow {
             return;
         };
         // 宿主只在这里决定。底栏不可用或手动折叠时由浮框接管，不能再渲染一个活的底栏输入框。
-        let host = if toolbar {
+        let (host, page) = if toolbar {
+            // 宽度和起填页共用一次快照，包括 PPT 的插值帧与图集拖动预览。
             let Some(slot) = self.toolbar_page(w.viewport_size().width.into(), cx) else {
                 return;
             };
-            if slot.inline && self.toolbar_page_live(cx) {
+            let host = if slot.inline && self.toolbar_page_live(cx) {
                 Host::Toolbar
             } else {
                 Host::Float
-            }
-        } else if matches!(route, Route::Paper | Route::Book) && self.can_host_page(id, cx) {
-            Host::Bar
+            };
+            (host, slot.first)
         } else {
-            Host::Float
+            let host = if matches!(route, Route::Paper | Route::Book) && self.can_host_page(id, cx)
+            {
+                Host::Bar
+            } else {
+                Host::Float
+            };
+            let page = if route == Route::Paper {
+                self.sampled_page(id).map_or(page, |p| p + 1)
+            } else {
+                page
+            };
+            (host, page)
         };
         self.page_editor = Some(Editor { id, route, host });
         self.modal = Modal::Page;
         self.field = Default::default();
-        let page = if route == Route::Paper && tab(cx, id).has_reader_pages() {
-            self.sampled_page(id).map_or(page, |p| p + 1)
-        } else {
-            page
-        };
         self.field.set(&page.to_string());
     }
     pub(crate) fn editing_page(&self, id: TabId, host: Host) -> bool {
@@ -645,7 +732,15 @@ mod tests {
     #[test]
     fn counter_budget_does_not_depend_on_current_digits() {
         let page = |first, last, width, scale| {
-            ToolbarPage::layout(5, (first, last), 178, false, true, width, scale)
+            ToolbarPage::layout(
+                5,
+                (first, last),
+                178,
+                Route::Paper,
+                Turns::single(first, 178),
+                width,
+                scale,
+            )
         };
         let cover = page(1, 1, 1000., 1.);
         let spread = page(12, 13, 1000., 1.);
@@ -654,7 +749,12 @@ mod tests {
         assert_eq!(cover.width, spread.width);
         assert!(spread.inline && !spread.compact);
         let tiny = page(99, 100, 300., 1.5);
-        assert!(tiny.compact && !tiny.inline && tiny.width >= 44.);
+        assert!(tiny.compact && !tiny.arrows && !tiny.inline && tiny.width >= 44.);
+        let middle = page(9, 10, 340., 1.);
+        assert!(middle.compact && middle.arrows && middle.inline);
+        assert_eq!(middle.width, page(10, 10, 340., 1.).width);
+        assert_eq!(cover.step(true), (Cmd::Prev, tr("上一页"), false));
+        assert_eq!(cover.step(false), (Cmd::Next, tr("下一页"), true));
         assert!(page(1, 1, 1000., 1.5).width > cover.width);
     }
 
@@ -690,23 +790,54 @@ mod tests {
     }
 }
 
+// 记录真实 paint 矩形而非固定像素偏移。清空后重绘还能断言被隐藏的按钮确实没有占位。
+#[cfg(all(test, windows))]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Counter,
+    Zoom,
+    ZoomChoice,
+    Jump,
+    Lock,
+    Left,
+    Right,
+    Fold,
+    FormatFold,
+    FormatOpen,
+    Rail,
+    More,
+    Search,
+    Side,
+    PictureFold,
+    ReaderFold,
+    LayersClose,
+    Speaker,
+}
 #[cfg(all(test, windows))]
 thread_local! {
-    static PROBES:std::cell::Cell<[Option<Point<Pixels>>;5]>=const{std::cell::Cell::new([None;5])};
+    static PROBES:std::cell::RefCell<HashMap<Probe, gpui::Bounds<Pixels>>> = Default::default();
 }
 #[cfg(all(test, windows))]
-pub(crate) fn test_button(index: usize) -> anyhow::Result<Point<Pixels>> {
-    PROBES.get()[index].ok_or_else(|| anyhow::anyhow!("未绘制页码或锁按钮 {index}"))
+pub(crate) fn clear_probes() {
+    PROBES.with_borrow_mut(HashMap::clear);
 }
 #[cfg(all(test, windows))]
-pub(crate) fn probe(button: gpui::Stateful<Div>, index: usize) -> gpui::Stateful<Div> {
+pub(crate) fn test_bounds(key: Probe) -> anyhow::Result<gpui::Bounds<Pixels>> {
+    PROBES
+        .with_borrow(|b| b.get(&key).copied())
+        .ok_or_else(|| anyhow::anyhow!("未绘制按钮 {key:?}"))
+}
+#[cfg(all(test, windows))]
+pub(crate) fn test_button(key: Probe) -> anyhow::Result<Point<Pixels>> {
+    Ok(test_bounds(key)?.center())
+}
+#[cfg(all(test, windows))]
+pub(crate) fn probe(button: gpui::Stateful<Div>, key: Probe) -> gpui::Stateful<Div> {
     button.relative().child(
         gpui::canvas(
             |_, _, _| (),
             move |b, _, _, _| {
-                let mut probes = PROBES.get();
-                probes[index] = Some(b.center());
-                PROBES.set(probes);
+                PROBES.with_borrow_mut(|buttons| buttons.insert(key, b));
             },
         )
         .absolute()
@@ -755,8 +886,8 @@ fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
                 }
             })
         };
-        let tap = |cx: &mut gpui::AsyncApp, i: usize| -> anyhow::Result<()> {
-            let p = PROBES.get()[i].context("底栏或倍率项未绘制")?;
+        let tap = |cx: &mut gpui::AsyncApp, i: Probe| -> anyhow::Result<()> {
+            let p = test_button(i)?;
             handle.update(cx, |_, w, cx| {
                 click(w, cx, p);
                 draw(w, cx);
@@ -771,9 +902,18 @@ fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
             reader.update(cx, |v, _, cx| v.commands(cx).iter().any(|a| a.0 == Cmd::Go))?,
             "命令面板缺少跳页"
         );
+        // 左边界禁用不冒泡，中间区域独占跳页。右键必须按原生书估算页前进。
+        for (arrow, expected) in [(Probe::Left, 1), (Probe::Right, 2), (Probe::Left, 1)] {
+            tap(cx, arrow)?;
+            ensure!(
+                reader.update(cx, |v, _, cx| v.modal == Modal::None
+                    && tab(cx, id).book_position().unwrap().current == expected)?,
+                "原生书箭头 {arrow:?}"
+            );
+        }
         // 真实命中顶栏，默认翻页不唤醒底栏，打开偏好后下一次翻页才短显。
         for (show, target) in [(false, 2), (true, 3)] {
-            let position = test_button(3)?;
+            let position = test_button(Probe::Jump)?;
             handle.update(cx, |_, w, cx| {
                 state(cx).config.show_hud_on_page_change = show;
                 hover(w, cx, position);
@@ -821,7 +961,7 @@ fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
             "离区未立即隐藏或误清倍率计时"
         );
         // 离区仍可编辑；Esc 关闭时按当前指针重判，不等下一个 MouseMove。
-        for (button, modal) in [(0, Modal::Page), (1, Modal::Presets)] {
+        for (button, modal) in [(Probe::Counter, Modal::Page), (Probe::Zoom, Modal::Presets)] {
             move_to(cx, true)?;
             tap(cx, button)?;
             move_to(cx, false)?;
@@ -837,7 +977,7 @@ fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
             );
         }
         // 在顶栏输入百分比不会同时激活底栏，锁定后再操作底栏。
-        tap(cx, 3)?;
+        tap(cx, Probe::Jump)?;
         ensure!(
             reader.update(cx, |v, _, _| v.editing_page(id, Host::Toolbar)
                 && v.chrome.reader.bottom == 0.
@@ -846,12 +986,12 @@ fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
         reader.update(cx, |v, _, _| v.field.set("０％"))?;
         key(cx, Some("enter"))?;
         move_to(cx, true)?;
-        tap(cx, 4)?;
+        tap(cx, Probe::Lock)?;
         ensure!(reader.update(cx, |v, _, cx| v.modal == Modal::None
             && v.preferences(cx).ebook_hud_pinned
             && !v.preferences(cx).pdf_hud_pinned
             && v.chrome.reader.bottom == 0.)?);
-        tap(cx, 0)?;
+        tap(cx, Probe::Counter)?;
         reader.update(cx, |v, _, _| -> anyhow::Result<()> {
             ensure!(
                 v.editing_page(id, Host::Bar)
@@ -917,7 +1057,7 @@ fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
         handle.update(cx, |_, w, cx| {
             w.dispatch_event(
                 gpui::PlatformInput::Scroll(gpui::ScrollEvent {
-                    position: PROBES.get()[0].unwrap(),
+                    position: test_button(Probe::Counter).unwrap(),
                     delta: gpui::ScrollDelta::Lines(point(
                         0.,
                         -1. / motion::notches(1., false) as f32,
@@ -932,9 +1072,9 @@ fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
             cx.update(|cx| tab(cx, id).book_position().unwrap().current == before + 1),
             "底栏滚轮"
         );
-        tap(cx, 1)?;
+        tap(cx, Probe::Zoom)?;
         ensure!(reader.update(cx, |v, _, _| v.modal == Modal::Presets)?);
-        tap(cx, 2)?;
+        tap(cx, Probe::ZoomChoice)?;
         ensure!(cx.update(|cx| tab(cx, id).zoom_factor() == 1.25
             && tab(cx, id).book_position().unwrap().total == total));
         let key_path = file_key(&path);

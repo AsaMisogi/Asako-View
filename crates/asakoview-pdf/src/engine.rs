@@ -1,4 +1,4 @@
-use crate::{SaveTargetExpectation, edit, renderer, save, text};
+use crate::{SaveTargetExpectation, edit, links, renderer, save, text};
 use anyhow::{Context, Result, bail, ensure};
 use asakoview_core::annotation::{LocalMark, NativeLayer};
 use asakoview_core::{pdf_edit::*, tile::Region};
@@ -165,8 +165,22 @@ enum Job {
         Tx<()>,
     ),
     ExportStep,
+    Headers(
+        DocumentId,
+        usize,
+        save::Stamp,
+        Box<edit::header::Inventory>,
+        Tx<Option<HeaderFooterSpec>>,
+    ),
     ProbePage(Arc<EditSnapshot>, PageId, Tx<PdfEditProbe>),
-    PreviewPage(Arc<EditSnapshot>, PageId, Region, Tx<Raster>),
+    PreviewPage(
+        Arc<EditSnapshot>,
+        PageId,
+        Region,
+        ViewportGen,
+        PaintTicket,
+        Tx<Raster>,
+    ),
     CommitEdit(
         Arc<EditSnapshot>,
         Option<(PathBuf, SaveTargetExpectation)>,
@@ -192,6 +206,9 @@ enum Job {
     PrintPage(DocumentId, usize, (u32, u32), Tx<Raster>),
     Paint(RasterKey, ViewportGen, PaintTicket, Tx<Raster>),
     Text(DocumentId, usize, bool, Tx<PageText>),
+    Links(DocumentId, usize, Tx<links::NativeLinks>),
+    LinkTop(DocumentId, links::LinkLocation, Tx<Option<f64>>),
+    Labels(DocumentId, Tx<Arc<toc::PageLabels>>),
     Previews(DocumentId, usize, Vec<i32>, Tx<Vec<String>>),
     Search {
         doc: DocumentId,
@@ -206,7 +223,11 @@ impl Job {
         matches!(self,Self::Search{reply,..} if !reply.closed() && reply.full())
     }
 }
-type Inbox = mpsc::Sender<(Priority, Job)>;
+type Access = Arc<Mutex<HashMap<DocumentId, Option<edit::Restriction>>>>;
+struct Inbox {
+    tx: mpsc::Sender<(Priority, Job)>,
+    access: Access,
+}
 static SHARED: Mutex<Weak<Inbox>> = Mutex::new(Weak::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -223,6 +244,8 @@ impl PdfEngine {
         let path = locate_pdfium()?;
         let (ready, init) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
+        let access = Access::default();
+        let permissions = access.clone();
         thread::Builder::new()
             .name("asakoview-pdf".into())
             .spawn(move || {
@@ -239,11 +262,11 @@ impl PdfEngine {
                     }
                 };
                 if ready.send(Ok(())).is_ok() {
-                    worker(&pdfium, rx);
+                    worker(&pdfium, rx, permissions);
                 }
             })?;
         init.recv().context("PDF 工作线程初始化中断")??;
-        let inbox = Arc::new(tx);
+        let inbox = Arc::new(Inbox { tx, access });
         *shared = Arc::downgrade(&inbox);
         Ok(Self(inbox))
     }
@@ -297,13 +320,47 @@ impl PdfEngine {
             Job::Export(s, options, cancel, progress, tx)
         })
     }
+    /// 修改权限与数字签名必须在进入编辑时检查，提交前仍会在新文件流上复查。
+    pub fn check_edit(&self, id: DocumentId) -> Result<Option<edit::Restriction>> {
+        self.0
+            .access
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .context("文档已关闭")
+    }
+    pub fn headers(&self, id: DocumentId, stamp: save::Stamp) -> Reply<Option<HeaderFooterSpec>> {
+        self.submit(Priority::Search, |tx| {
+            Job::Headers(id, 0, stamp, Default::default(), tx)
+        })
+    }
     /// 读取源页，不含本轮草稿。关闭接收端可撤回排队中的探测或预览。
     pub fn probe_page(&self, s: Arc<EditSnapshot>, id: PageId) -> Reply<PdfEditProbe> {
         self.submit(Priority::Text, |tx| Job::ProbePage(s, id, tx))
     }
     pub fn preview_page(&self, s: Arc<EditSnapshot>, id: PageId, region: Region) -> Reply<Raster> {
-        self.submit(Priority::VisibleTile, |tx| {
-            Job::PreviewPage(s, id, region, tx)
+        self.preview_tracked(
+            s,
+            id,
+            region,
+            Priority::VisibleTile,
+            tile::ViewportClock::default().current(),
+            PaintTicket::new(Priority::VisibleTile, 0),
+        )
+    }
+    /// 与原页渲染共用工单排序；缩略图即使需要开临时文档，也只能在 P5 排队。
+    pub fn preview_tracked(
+        &self,
+        s: Arc<EditSnapshot>,
+        id: PageId,
+        region: Region,
+        priority: Priority,
+        generation: ViewportGen,
+        ticket: PaintTicket,
+    ) -> Reply<Raster> {
+        self.submit(priority, |tx| {
+            Job::PreviewPage(s, id, region, generation, ticket, tx)
         })
     }
     /// None 写回并原 ID 换句柄；Some 只输出副本，不改变原书状态。
@@ -339,7 +396,7 @@ impl PdfEngine {
             batch: Default::default(),
             reply: SearchReply::Positions(tx.clone(), None),
         };
-        if self.0.send((Priority::Search, job)).is_err() {
+        if self.0.tx.send((Priority::Search, job)).is_err() {
             let _ = tx.try_send(Err(anyhow::anyhow!("PDF 工作线程已退出")));
         }
         rx
@@ -364,7 +421,7 @@ impl PdfEngine {
             batch: Default::default(),
             reply: SearchReply::Live(tx.clone(), None),
         };
-        if self.0.send((Priority::Search, job)).is_err() {
+        if self.0.tx.send((Priority::Search, job)).is_err() {
             let _ = tx.try_send(Err(anyhow::anyhow!("PDF 工作线程已退出")));
         }
         rx
@@ -418,6 +475,17 @@ impl PdfEngine {
     pub fn page_text_low(&self, id: DocumentId, page: usize) -> Reply<PageText> {
         self.submit(Priority::Search, |tx| Job::Text(id, page, false, tx))
     }
+    /// 仅在纸面被请求时枚举链接，不增加打开和量页路径的工作。
+    pub fn page_links(&self, id: DocumentId, page: usize) -> Reply<links::NativeLinks> {
+        self.submit(Priority::Search, |tx| Job::Links(id, page, tx))
+    }
+    /// 真正点击属于交互请求；只加载一张即将显示的目标页，后续渲染复用热页。
+    pub fn link_top(&self, id: DocumentId, at: links::LinkLocation) -> Reply<Option<f64>> {
+        self.submit(Priority::Text, |tx| Job::LinkTop(id, at, tx))
+    }
+    pub fn page_labels(&self, id: DocumentId) -> Reply<Arc<toc::PageLabels>> {
+        self.submit(Priority::Search, |tx| Job::Labels(id, tx))
+    }
     /// 打印必须重新打开同一版本的磁盘文件：阅读句柄可能已隐藏本地批注镜像，
     /// 而用户刚保存的标注又只存在于新文件。复用引擎记录的真实路径也能处理
     /// 电子书和幻灯片的 PDF 阅读副本。返回 None 表示文档权限不允许打印。
@@ -432,7 +500,7 @@ impl PdfEngine {
     }
     fn submit<T>(&self, p: Priority, build: impl FnOnce(Tx<T>) -> Job) -> Reply<T> {
         let (tx, rx) = async_channel::bounded(1);
-        if self.0.send((p, build(tx.clone()))).is_err() {
+        if self.0.tx.send((p, build(tx.clone()))).is_err() {
             let _ = tx.try_send(Err(anyhow::anyhow!("PDF 工作线程已退出")));
         }
         rx
@@ -635,6 +703,7 @@ impl HotPage<'_> {
 
 /// 字段按声明顺序析构：先释放热页缓存再关文档。
 struct Book<'a> {
+    labels: links::Labels,
     hot: VecDeque<HotPage<'a>>,
     doc: PdfDocument<'a>,
     // PDFium 关闭单页后仍可能把解析对象留到文档析构。整书顺扫用短生命周期
@@ -707,6 +776,7 @@ impl<'a> Book<'a> {
             .with_context(|| format!("打开 {} 失败", path.display()))?;
         ensure!(!doc.pages().is_empty(), "文档没有页面");
         Ok(Self {
+            labels: Default::default(),
             hot: VecDeque::with_capacity(HOT_PAGES),
             doc,
             source,
@@ -911,7 +981,7 @@ impl<'a> Book<'a> {
     }
 }
 
-fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
+fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>, access: Access) {
     let mut books: HashMap<DocumentId, Book> = HashMap::new();
     let mut queue = PriorityQueue::default();
     let mut scratch = Vec::new();
@@ -932,18 +1002,24 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
         // 只清理尚未领走的过期/已取消任务。退回明确的取消结果，让等待方能区分撤回与渲染失败。
         queue.retain(|job| match job {
             Job::Paint(_, generation, ticket, reply)
+            | Job::PreviewPage(_, _, _, generation, ticket, reply)
                 if ticket.withdrawn() || !generation.is_current() || reply.is_closed() =>
             {
                 let _ = reply.try_send(Err(Cancelled.into()));
                 false
             }
             Job::Text(_, _, _, reply) if reply.is_closed() => false,
+            Job::Links(_, _, reply) if reply.is_closed() => false,
+            Job::LinkTop(_, _, reply) if reply.is_closed() => false,
+            Job::Labels(_, reply) if reply.is_closed() => false,
             Job::Previews(_, _, _, reply) if reply.is_closed() => false,
             Job::Search { reply, .. } if reply.closed() => false,
             _ => true,
         });
         let job = match queue.pop_ranked(|job| match job {
-            Job::Paint(_, _, ticket, _) => Some(ticket.rank()),
+            Job::Paint(_, _, ticket, _) | Job::PreviewPage(_, _, _, _, ticket, _) => {
+                Some(ticket.rank())
+            }
             _ => None,
         }) {
             Some(job) => job,
@@ -1050,6 +1126,28 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     }
                 }
             }
+            Job::Headers(id, i, stamp, mut inventory, tx) => {
+                if tx.is_closed() {
+                    continue;
+                }
+                // 每次只读一页，下一轮优先处理正文、缩略图和输入。关闭接收端即停止。
+                let read = (|| -> Result<usize> {
+                    let book = books.get_mut(&id).context("文档已关闭")?;
+                    ensure!(book.stamp == stamp, FileIssue::PdfChanged);
+                    let page = book.scan_page(pdfium, i)?;
+                    inventory.add(&page, i)?;
+                    Ok(book.doc.pages().len() as usize)
+                })();
+                match read {
+                    Ok(n) if i + 1 < n => queue.push(
+                        Priority::Search,
+                        Job::Headers(id, i + 1, stamp, inventory, tx),
+                    ),
+                    other => {
+                        let _ = tx.try_send(other.and_then(|n| inventory.finish(n)));
+                    }
+                }
+            }
             Job::ProbePage(s, id, tx) => {
                 if !tx.is_closed() {
                     let _ = tx.try_send(books.get(&s.document).context("文档已关闭").and_then(
@@ -1060,12 +1158,17 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     ));
                 }
             }
-            Job::PreviewPage(s, id, region, tx) => {
+            Job::PreviewPage(s, id, region, generation, ticket, tx) => {
                 if !tx.is_closed() {
                     let _ = tx.try_send(books.get(&s.document).context("文档已关闭").and_then(
                         |book| {
                             book.check_source(&s)?;
-                            edit::preview(pdfium, &book.path, &s, id, region)
+                            if !generation.is_current() || !ticket.start() {
+                                return Err(Cancelled.into());
+                            }
+                            let raster = edit::preview(pdfium, &book.path, &s, id, region)?;
+                            ensure!(generation.is_current(), Cancelled);
+                            Ok(raster)
                         },
                     ));
                 }
@@ -1130,8 +1233,13 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     Ok(true) => {
                         let info = book.metadata(sizes);
                         let id = info.id;
+                        // 与打开结果一起发布；锁内只更新小枚举，UI 从不等待 PDFium。
+                        let limitation = edit::restriction(&book.doc);
+                        access.lock().unwrap().insert(id, limitation);
                         if tx.try_send(Ok(info)).is_ok() {
                             books.insert(id, book);
+                        } else {
+                            access.lock().unwrap().remove(&id);
                         }
                     }
                     Err(e) => {
@@ -1146,8 +1254,13 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 match Book::open(pdfium, path, layer) {
                     Ok((book, info)) => {
                         let id = info.id;
+                        // 与打开结果一起发布；锁内只更新小枚举，UI 从不等待 PDFium。
+                        let limitation = edit::restriction(&book.doc);
+                        access.lock().unwrap().insert(id, limitation);
                         if reply.try_send(Ok(info)).is_ok() {
                             books.insert(id, book);
+                        } else {
+                            access.lock().unwrap().remove(&id);
                         }
                     }
                     Err(e) => {
@@ -1244,6 +1357,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 }
             }
             Job::Close(id, reply) => {
+                access.lock().unwrap().remove(&id);
                 books.remove(&id);
                 let _ = reply.try_send(Ok(()));
             }
@@ -1325,6 +1439,32 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 } else {
                     Err(Cancelled.into())
                 });
+            }
+            Job::Links(id, i, tx) => {
+                let _ = tx.try_send(books.get_mut(&id).context("文档已关闭").and_then(|b| {
+                    let doc = b.doc.bindings().get_handle_from_document(&b.doc);
+                    let count = b.doc.pages().len() as usize;
+                    links::extract(doc, count, &b.page(i)?.page)
+                }));
+            }
+            Job::LinkTop(id, at, tx) => {
+                let _ = tx.try_send(
+                    books
+                        .get_mut(&id)
+                        .context("文档已关闭")
+                        .and_then(|b| at.top(&b.page(at.page)?.page)),
+                );
+            }
+            Job::Labels(id, tx) => {
+                if let Some(b) = books.get_mut(&id) {
+                    if let Some(labels) = b.labels.step(&b.doc) {
+                        let _ = tx.try_send(Ok(labels));
+                    } else {
+                        queue.push(Priority::Search, Job::Labels(id, tx));
+                    }
+                } else {
+                    let _ = tx.try_send(Err(anyhow::anyhow!("文档已关闭")));
+                }
             }
             Job::Text(id, i, cache_hot, reply) => {
                 if !reply.is_closed() {

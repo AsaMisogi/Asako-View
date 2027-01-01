@@ -4,6 +4,7 @@ use gpui::{Keystroke, Stateful};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Menu {
     Pages,
+    Header,
     Export,
     Fonts,
     Color,
@@ -80,6 +81,7 @@ pub(super) enum Action {
     Quality(i8),
     Notes,
     Images,
+    Renumber(bool),
     Export,
     Stop,
 }
@@ -89,6 +91,16 @@ fn button(
     glyph: &'static str,
     action: Action,
     on: bool,
+    cx: &Cx,
+) -> Stateful<Div> {
+    enabled_button(label, glyph, action, on, true, cx)
+}
+fn enabled_button(
+    label: impl Into<String>,
+    glyph: &'static str,
+    action: Action,
+    on: bool,
+    enabled: bool,
     cx: &Cx,
 ) -> Stateful<Div> {
     let t = theme(cx);
@@ -126,9 +138,7 @@ fn button(
                 .text_color(t.accent)
                 .font_weight(FontWeight::SEMIBOLD)
         })
-        .cursor_pointer()
-        .hover(move |d| d.bg(mix(t.soft, t.accent, 0.12)))
-        .active(move |d| d.bg(t.line))
+        .when(!enabled, |d| d.opacity(0.38))
         .when(!glyph.is_empty(), |d| d.child(icon(glyph, 15.)))
         .when(!label.is_empty(), |d| d.child(label))
         .when(matches!(action, Action::Menu(_)), |d| {
@@ -144,12 +154,17 @@ fn button(
             })
             .into()
         })
-        .on_click(cx.listener(move |v, _, w, cx| {
-            if matches!(action, Action::Menu(_)) {
-                v.pdf_menu_x = Some((f32::from(w.mouse_position().x) - 42.).max(6.))
-            }
-            v.pdf_action(action, w, cx)
-        }))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |d| d.bg(mix(t.soft, t.accent, 0.12)))
+                .active(move |d| d.bg(t.line))
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    if matches!(action, Action::Menu(_)) {
+                        v.pdf_menu_x = Some((f32::from(w.mouse_position().x) - 42.).max(6.))
+                    }
+                    v.pdf_action(action, w, cx)
+                }))
+        })
 }
 fn fonts(cx: &App) -> &[font_index::Family] {
     if let font_index::Index::Ready(v) = &app(cx).font_index {
@@ -207,19 +222,16 @@ impl WorkspaceWindow {
                     bar = bar.child(line(t));
                 }
                 let tiny = slim && matches!(i, 4..=6);
-                let b = button(
+                let b = enabled_button(
                     if tiny { "" } else { label },
                     if !tiny && slim && i != 0 { "" } else { glyph },
                     act,
                     on,
+                    !matches!(act,History(redo) if !e.can_history(redo)),
                     cx,
                 );
 
-                let disabled = match act {
-                    History(redo) => !e.can_history(redo),
-                    _ => false,
-                };
-                bar = bar.child(b.when(disabled, |d| d.opacity(0.38)));
+                bar = bar.child(b);
             }
         }
         let mut out = col().w_full().bg(t.surface).text_color(t.ink).child(
@@ -337,23 +349,36 @@ impl WorkspaceWindow {
         let s = doc(cx, self.nav.reading().unwrap());
         let page = s.current();
         let count = s.meta.pages.len();
-        row()
-            .justify_center()
-            .gap_1()
-            .pb_2()
-            .child(button("", "plus", Blank(0), false, cx))
-            .child(button("", "up", Move(-1), false, cx).when(page == 0, |d| d.opacity(0.38)))
-            .child(
-                button("", "down", Move(1), false, cx).when(page + 1 == count, |d| d.opacity(0.38)),
-            )
-            .child(button("", "copy", Duplicate, false, cx))
-            .child(button("", "rotate", Turn, false, cx))
-            .child(button("", "delete", Remove, false, cx).when(count == 1, |d| d.opacity(0.38)))
+        let enabled = !session(cx, s.meta.id).busy();
+        let mut bar = row().justify_center().gap_1().pb_2();
+        for (icon, act, ok) in [
+            ("plus", Blank(0), true),
+            ("up", Move(-1), page > 0),
+            ("down", Move(1), page + 1 < count),
+            ("copy", Duplicate, true),
+            ("rotate", Turn, true),
+            ("delete", Remove, count > 1),
+        ] {
+            bar = bar.child(enabled_button("", icon, act, false, enabled && ok, cx));
+        }
+        bar
     }
     pub fn pdf_notice(&self, cx: &Cx) -> Option<Div> {
+        if self.modal == Modal::PdfPanel(Menu::Header) {
+            return None;
+        }
         let e = session(cx, self.editing_pdf(cx)?);
         let text = if let Some(err) = &e.error {
             err.as_str()
+        } else if let Some(r) = e.snapshot.header_footer.rule()
+            && (r
+                .ranges
+                .last()
+                .is_some_and(|v| *v.end() >= e.snapshot.pages.len())
+                || r.count(e.snapshot.pages.len()) == 0)
+        {
+            // 删除物理页不擅自扩大或清空用户指定的范围；提示用户调整，撤销可直接恢复。
+            tr("页眉和页脚范围越界")
         } else if e
             .active
             .as_ref()
@@ -409,11 +434,13 @@ impl WorkspaceWindow {
                 - 20.)
                 .max(90.)));
         match menu {
+            Menu::Header => return self.header_panel(w, cx),
             Menu::Pages => {
                 use Action::*;
                 let page = doc(cx, self.nav.reading().unwrap()).current();
                 for (name, glyph, act) in [
                     (tr("缩略图"), "side", Side),
+                    (tr("页眉和页脚…"), "file", Menu(self::Menu::Header)),
                     (tr("空白页 · 同当前尺寸"), "plus", Blank(0)),
                     (tr("A4 竖向"), "file", Blank(1)),
                     (tr("A4 横向"), "file", Blank(2)),
@@ -520,6 +547,27 @@ impl WorkspaceWindow {
                                 .child(self.editor(tr("留空为全部，如 1-3,5"), cx)),
                         ),
                     );
+                if e.snapshot.header_footer.rule().is_some() {
+                    d = d.child(
+                        row()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(button(
+                                tr("沿用文档页码"),
+                                "",
+                                Renumber(false),
+                                !o.renumber,
+                                cx,
+                            ))
+                            .child(button(
+                                tr("按导出顺序重新编号"),
+                                "",
+                                Renumber(true),
+                                o.renumber,
+                                cx,
+                            )),
+                    );
+                }
                 if image(o.format) {
                     let mut dpi = row().gap_1().child("DPI");
                     for i in [150, 200, 300] {
@@ -614,7 +662,7 @@ impl WorkspaceWindow {
         }
         if !matches!(
             action,
-            Format(_) | Dpi(_) | Quality(_) | Notes | Images | Export
+            Format(_) | Dpi(_) | Quality(_) | Notes | Images | Renumber(_) | Export
         ) {
             self.modal = Modal::None;
         }
@@ -626,6 +674,7 @@ impl WorkspaceWindow {
             }
             History(redo) => self.history_pdf(book, redo, cx),
             Save => self.commit_pdf_edit(book, w, cx),
+            Menu(self::Menu::Header) => return self.open_header(book, w, cx),
             Menu(m) => {
                 if m == self::Menu::Export {
                     self.field = Default::default();
@@ -639,9 +688,10 @@ impl WorkspaceWindow {
             Side => self.act(Cmd::Drawer(1), w, cx),
             Import(img) => self.import_pdf_pages(book, img, w, cx),
             Blank(_) | Duplicate | Turn | Move(_) | Remove => {
-                self.pages_pdf(book, action, vec![], cx)
+                self.pages_pdf(book, action, vec![], None, cx)
             }
             Export => self.export_pdf(book, cx),
+            Renumber(value) => session_mut(cx, book).options.renumber = value,
             Format(f) => session_mut(cx, book).options.format = f,
             Dpi(i) => session_mut(cx, book).options.dpi = i,
             Quality(i) => {
@@ -725,6 +775,9 @@ impl WorkspaceWindow {
         if matches!(self.modal, Modal::PdfPanel(_)) {
             if self.typing() && box_key(k, self.field.is_composing()) == KeyOutcome::PassToIme {
                 return KeyOutcome::PassToIme;
+            }
+            if self.modal == Modal::PdfPanel(Menu::Header) {
+                return self.header_key(k, w, cx);
             }
             if key == "escape" {
                 self.modal = Modal::None;

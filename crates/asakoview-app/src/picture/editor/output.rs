@@ -130,6 +130,7 @@ impl WorkspaceWindow {
             let has_source = !path.as_os_str().is_empty() && editor.snapshot.is_none();
             let id = self.create_picture(path, has_source, w, cx);
             editor.detached = true;
+            editor.init_sidebar(&prefs(cx).pictures);
             pic_mut(cx, id).editor = editor;
             self.load_edit_preview(id, shared, cx);
             self.attach(id, true, None, w, cx);

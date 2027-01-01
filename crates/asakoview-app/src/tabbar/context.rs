@@ -560,6 +560,26 @@ impl WorkspaceWindow {
             && self.popup.path() == Some(path)
     }
     #[cfg(all(test, windows))]
+    pub(crate) fn test_popup_rail_count(&self) -> usize {
+        self.popup
+            .chain
+            .iter()
+            .flat_map(|level| &level.items)
+            .filter(|r| r.action == Action::Command(Cmd::Minimap))
+            .count()
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_reopen_hud(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.ensure_menu(w, cx);
+        let row = self.popup.chain[0]
+            .items
+            .iter()
+            .find(|r| matches!(r.action, Action::Command(Cmd::Hud(_))))
+            .expect("菜单中的底部阅读栏");
+        assert!(!row.on);
+        self.invoke_popup(row.action, w, cx);
+    }
+    #[cfg(all(test, windows))]
     pub(crate) fn test_toolbar_menu(&mut self, w: &mut Window, cx: &mut Cx) {
         self.ensure_menu(w, cx);
         fn find(rows: &[Row]) -> Option<&Row> {
@@ -684,6 +704,25 @@ impl WorkspaceWindow {
                 return;
             }
             Action::Command(cmd) => {
+                // 只有菜单的「显示」才代表手动展开。设置里的策略命令仍可单独隐藏栏，
+                // 不得抹掉折叠记忆。两层都隐藏时一次解除；若策略已允许，则不写策略。
+                if let Cmd::Hud(policy) = cmd
+                    && let Some(id) = self.folded_hud(cx)
+                {
+                    self.close_popup(cx);
+                    if !prefs(cx).hud.visible(self.clean) {
+                        self.act(Cmd::Hud(policy), w, cx);
+                    }
+                    self.reopen_hud(id, cx);
+                    return;
+                }
+                if let Cmd::Toolbar(policy) = cmd
+                    && self.document_toolbar_folded(cx)
+                    && !prefs(cx).toolbar.visible(self.clean && !self.nav.home)
+                    && policy.visible(self.clean && !self.nav.home)
+                {
+                    self.set_toolbar_folded(false, cx);
+                }
                 // act 先取旧模态；提前 close 会使 action_hit 退回左图。
                 if cmd == Cmd::ThemeMenu {
                     self.theme_anchor
@@ -1697,21 +1736,45 @@ impl WorkspaceWindow {
                 surface,
                 Surface::HomeToolbar | Surface::EditorToolbar | Surface::BatchToolbar
             );
-        // 页码不进入 LayoutPatch 或工具组动画，优先扣除固定槽，再把中间命令送入「更多」。
-        let page = tail.then(|| self.toolbar_page(width, cx)).flatten();
-        // 格式入口和页码一样是固定尾槽，先扣预算，绝不随可编排命令掉入更多。
-        let reopen = target
+        // 先扣除固定键；收起键关闭后不留下占位，全屏退出和格式恢复仍各算各的。
+        let mut page = tail.then(|| self.toolbar_page(width, cx)).flatten();
+        let mut reopen = target
             .document
             .filter(|&id| tail && self.format_reopen(id, cx));
-        let width = width
-            - if tail { 36. } else { 0. }
-            - page.map_or(0., |p| p.width + 6.)
-            - if reopen.is_some() {
-                84. * prefs(cx).ui_font_scale + 6.
+        let mut width = width
+            - if tail {
+                self.toolbar_tail_width(cx)
             } else {
                 0.
-            };
+            }
+            - page.map_or(0., |p| p.width + 6.);
         let compact = width / scale < 820.;
+        // 默认右轨放在「更多」后，但原有装箱器要求「更多」是最后一项。
+        // 先取出这一个可编排按钮；放不下时只放回溢出菜单，不额外复制一份入口。
+        let mut rail = if catalog::default_rail(prefs(cx), surface)
+            && items
+                .last()
+                .is_some_and(|r| r.action == Action::Command(Cmd::Minimap))
+        {
+            items.pop()
+        } else {
+            None
+        };
+        if let Some(r) = &rail {
+            let span = r.toolbar_span(surface, compact, scale);
+            if width - span >= 156. * scale {
+                width -= span;
+            } else {
+                if !items.last().is_some_and(Row::is_more) {
+                    items.push(Row::simple(tr("更多"), "more", Action::Group));
+                }
+                items
+                    .last_mut()
+                    .unwrap()
+                    .children
+                    .push(rail.take().unwrap());
+            }
+        }
         let picture = matches!(surface, Surface::PictureToolbar | Surface::GalleryToolbar);
         let editor = surface == Surface::EditorToolbar;
         let read_only = picture
@@ -1891,6 +1954,16 @@ impl WorkspaceWindow {
                 right: i >= right,
             });
         }
+        let docked = rail.is_some();
+        if let Some(r) = rail {
+            groups.push(ToolGroup {
+                span: r.toolbar_span(surface, compact, scale),
+                rows: vec![r],
+                widths: None,
+                divider: false,
+                right: true,
+            });
+        }
         let mut motion = self.ui.toolbar.borrow_mut();
         let groups = if window.is_some()
             && let Some(id) = target.document
@@ -1904,10 +1977,18 @@ impl WorkspaceWindow {
         } else {
             groups.iter().map(|g| (g, 1., true)).collect()
         };
+        // 左组结束时插入一次。过渡期有退场副本，用 take 保证即使没有右组，
+        // 末尾补留白也不会重复挂载页码或 IME 端点。
+        let mut before_space = |bar: Div| {
+            bar.when_some(page.take(), |b, p| {
+                b.child(self.toolbar_counter(p, cx).ml(px(6.)))
+            })
+            .child(div().flex_1())
+        };
         let mut right = false;
         for (i, (group, alpha, live)) in groups.into_iter().enumerate() {
             if group.right && !right {
-                bar = bar.child(div().flex_1());
+                bar = before_space(bar);
                 right = true;
             }
             if alpha <= 0. {
@@ -1915,6 +1996,13 @@ impl WorkspaceWindow {
             }
             let span = group.span;
             let r = &group.rows[0];
+            if docked
+                && live
+                && r.action == Action::Command(Cmd::Minimap)
+                && let Some(id) = reopen.take()
+            {
+                bar = bar.child(self.format_handle(id, true, cx).ml(px(6.)));
+            }
             if let Some(widths) = group.widths
                 && let Some(id) = target.document
             {
@@ -2022,6 +2110,21 @@ impl WorkspaceWindow {
             if r.action == Action::Command(Cmd::ImmersiveFullscreen) {
                 button = crate::window::native_tests::immersive::probe(button, false);
             }
+            #[cfg(all(windows, test))]
+            if r.is_more() {
+                button = book_position::probe(button, book_position::Probe::More);
+            } else if let Action::Command(cmd) = r.action {
+                use book_position::Probe;
+                let index = match cmd {
+                    Cmd::Minimap => Some(Probe::Rail),
+                    Cmd::Search => Some(Probe::Search),
+                    Cmd::Side => Some(Probe::Side),
+                    _ => None,
+                };
+                if let Some(i) = index {
+                    button = book_position::probe(button, i);
+                }
+            }
             if !r.group() {
                 let action = r.action;
                 let target = target.clone();
@@ -2071,17 +2174,23 @@ impl WorkspaceWindow {
         }
         if tail {
             let full = self.app_fullscreen();
-            bar = bar
-                .when(!right, |b| b.child(div().flex_1()))
-                .when_some(reopen, |bar, id| {
-                    bar.child(self.format_handle(id, true, cx).ml(px(6.)))
-                })
-                .when_some(page, |bar, p| {
-                    bar.child(self.toolbar_counter(p, cx).ml(px(6.)))
-                });
+            if !right {
+                bar = before_space(bar);
+            }
+            if let Some(id) = reopen {
+                bar = bar.child(self.format_handle(id, true, cx).ml(px(6.)));
+            }
+            if !full && !prefs(cx).show_toolbar_collapse_button {
+                return bar;
+            }
             bar = bar.child(
                 row()
                     .id("fold-document-toolbar")
+                    .map(|b| {
+                        #[cfg(all(windows, test))]
+                        let b = book_position::probe(b, book_position::Probe::Fold);
+                        b
+                    })
                     .flex_none()
                     .ml(px(6.))
                     .size(px(30.))
@@ -2107,8 +2216,7 @@ impl WorkspaceWindow {
                         if v.app_fullscreen() {
                             v.act(Cmd::ImmersiveFullscreen, w, cx)
                         } else {
-                            v.toolbar_folded = true;
-                            cx.notify();
+                            v.set_toolbar_folded(true, cx);
                         }
                     })),
             );
