@@ -45,7 +45,7 @@ Asako-View/
 - **平移与缩放**：视口位置逐帧更新。若 PDF 的有序绘制计划（含预取与优先级）未变，无需重新合并多窗口队列。纹理释放、任务过期、重试、窗口可见性变化仍会触发重新检查。无边框模式跳过导航轨构建，不触发不可见缩略图拉取。
 - **底图与标注分离**：阅读句柄按打开时的 `original_layer` 隐藏已写入 PDF 的本地标注，实时标注由矢量层绘制。原子替换后，旧句柄仍读旧文件，所以只更新写回版本戳 `stamp`，直到重开句柄才换隐藏层。否则，删除某页最后一条标注并多次保存后，旧标注可能在首次加载该页时重新出现。
 - **PDF 原生编辑、页面组织与七格式导出**：阅读态零编辑开销，点击编辑后按页懒探测 `ProbePage` 聚合视觉行；文本写入采用「原对象真改 + 独立回读校验 → 系统真 TTF / `FPDF_SUBSET_NEW_FONTS (1<<3)` 与显式 CID 子集重建 → 扫描件明确覆盖改字」三级策略；页面组织基于稳定 `PageId` / `PageSlot` 延迟到独立事务保存（`FPDFPage_New`/`FPDF_ImportPagesByIndex`/`FPDF_MovePages`/`FPDFPage_Delete`/`FPDFPage_SetRotation`），保存后重开校验并通过 `CommitReceipt` 无缝切换文档句柄与侧车标注映射；导出管线绕过阅读 1440 px 上限支持 PDF、PNG/JPEG/WebP、TXT、Markdown 与纯 Rust OOXML `.docx` 分页流式输出。
-- **显式 GPU 纹理回收**：切走 PDF 标签时只撤回请求，并记下上一屏可见的底图与高清块；淘汰前按最近停放优先刷新这些后台保留键（合计不超过缓存预算的三分之一），当前可见工作集最后刷新，空间不足时先牺牲后台保留项，切回即可先复用画面再补齐缺口。原地写回标注无需清空整书纹理。最后一个引用关闭时清理该文档。PDF 与看图分别采用独立缓存预算（128–1024 MiB，默认各 256 MiB），Markdown 媒体独立管理，淘汰或关闭文档时在主线程调用 `cx.drop_image` 释放 GPUI 图集纹理。
+- **显式 GPU 纹理回收**：切走 PDF 标签时只撤回请求，并记下上一屏可见的底图与高清块（进入提取文字视图前同样记下）；淘汰前刷新这些后台保留键（合计不超过缓存预算的三分之一），切回但尚未建立新计划的标签先于已停放标签、已停放标签按最近停放优先，当前可见工作集最后刷新，空间不足时先牺牲后台保留项，切回即可先复用画面再补齐缺口。原地写回标注无需清空整书纹理。最后一个引用关闭时清理该文档。PDF 与看图分别采用独立缓存预算（128–1024 MiB，默认各 256 MiB），Markdown 媒体独立管理，淘汰或关闭文档时在主线程调用 `cx.drop_image` 释放 GPUI 图集纹理。
 
 ### 2. 图片浏览、动图与编辑管线
 - **透明图采样与面积缩小**：通过 `vendor/gpui_renderer_d3d11` 对图片批次（`is_image`）在顶点着色器传递逻辑源图块整数边界，像素着色器在非 1:1 采样时对四个邻点各自限界并做浮点透明度加权双线性插值再还原直通色，消除透明底 GIF / PNG / SVG 在棋盘格背景下的杂边与 ≤512 px 共享图集越界串色，同时保持原图像素无损直通契约；`asakoview-image/src/mip.rs` 提供按覆盖面积与透明度加权的任意比例缩小，供批量缩略图及大幅缩小显示层使用。
@@ -135,7 +135,7 @@ Asako-View/
 
 ## 五、正式构建与 Windows 集成
 
-- `scripts/build-release.ps1` 以 `cargo build --locked --release -p asakoview-app --no-default-features` 构建阅读器。六个冒烟场景、样本文档和 UI 探针仅在显式启用 `smoke` 时编译。正式版在单实例转交和打开文件之前拒绝 `--smoke` 与 `--smoke-*`。
+- `scripts/build-release.ps1` 以 `cargo build --locked --release -p asakoview-app --no-default-features` 构建阅读器。七个冒烟场景、样本文档和 UI 探针仅在显式启用 `smoke` 时编译；其中 `--smoke-parked <两本长篇 PDF>` 用隐藏窗口端到端验证后台标签上一屏纹理在另一标签持续渲染后仍然存活，且只依赖修复前后都存在的公开状态，可用于回归对照。正式版在单实例转交和打开文件之前拒绝 `--smoke` 与 `--smoke-*`。
 - 运行 `cargo test --workspace --locked` 检查工作区；用 `cargo check --locked -p asakoview-app --features smoke` 检查自动化入口。要实跑场景，可执行 `cargo run --locked -p asakoview-app --features smoke -- --smoke-extensions`。
 - 安装向导通过 `--register-formats=` 注册用户选择的「打开方式」。HTML、SVG、CSV/TSV、CSS、JSON/XML 默认不勾选。应用内更新不重放这些安装任务。
 - Windows 11 的 Edit / Batch 分别核对当前用户的包名、四段版本、发布者和外部安装目录。存在 MSIX 时归档清单还要与同目录清单相符。以安装器提供的版本为准，避免阅读器单独更新后误判右键组件。

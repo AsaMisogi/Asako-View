@@ -11,6 +11,9 @@ use std::{cell::Cell, rc::Rc};
 // 不改动原有轨迹或其通过条件。统计在主画布实际绘制时记录，不按后台回调冒充上屏。
 #[path = "smoke/strip.rs"]
 mod strip_scenario;
+// 后台标签纹理保留场景与图片拖条共用同一套隐藏窗口驱动，只随 smoke 编译。
+#[path = "smoke/parked.rs"]
+mod parked_scenario;
 
 #[derive(Default)]
 struct DragQuality {

@@ -325,24 +325,36 @@ impl DocumentSession {
         self.painted.clear();
     }
     /// 离开屏幕时记住上一帧真正可见的底图与高清块，不再为隐藏标签请求新页。
-    /// 已经隐藏的会话再次 park 时保留原记录，不能让跨窗转移时的临时状态覆盖它。
+    /// 提取文字模式没有纸面计划，沿用进入该模式前记下的上一屏；已经隐藏的会话
+    /// 再次 park 时保留原记录，不能让跨窗转移时的临时状态覆盖它。
     pub(crate) fn park(&mut self) {
-        if self.visible && !self.source.active {
-            let mut seen = HashSet::new();
-            let keys: Vec<Key> = self
-                .plan
-                .iter()
-                .filter(|(_, p)| matches!(p, Priority::VisibleBase | Priority::VisibleTile))
-                .map(|(key, _)| *key)
-                .filter(|key| seen.insert(*key))
-                .collect();
-            if !keys.is_empty() {
-                self.resume = keys;
+        if self.visible {
+            self.remember_screen();
+            if !self.resume.is_empty() {
                 self.parked_at = Some(Instant::now());
             }
         }
         self.visible = false;
         self.clear_demand();
+    }
+    /// 纸面离开屏幕前记下当前可见键：切走标签，或进入提取文字视图。
+    /// 已有记录时不被空计划覆盖；隐藏会话不记录，避免把后台计划当成上一屏。
+    pub(crate) fn remember_screen(&mut self) {
+        if !self.visible || self.source.active {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let keys: Vec<Key> = self
+            .plan
+            .iter()
+            .filter(|(_, p)| matches!(p, Priority::VisibleBase | Priority::VisibleTile))
+            .map(|(key, _)| *key)
+            .filter(|key| seen.insert(*key))
+            .collect();
+        if !keys.is_empty() {
+            self.resume = keys;
+            self.parked_at = Some(Instant::now());
+        }
     }
     /// 回到屏幕先保留旧贴图，等新一帧需求进入派发后再清空，避免切回或还原的首帧前被淘汰。
     pub(crate) fn show(&mut self) {
@@ -1305,8 +1317,8 @@ pub fn dispatch(cx: &mut App) {
 
 /// 仅在确实要淘汰时刷新工作集热度。优先层级固定为：当前可见底图与高清块 >
 /// 切回但尚未建立新计划的保留键 > 最近停放的后台标签上一屏 > 其它旧缓存。
-/// 后台保留合计不超过目标预算的三分之一。get 会把键移到 MRU，因此统一按优先级
-/// 从低到高触摸，最后触摸的当前底图最晚被淘汰。
+/// 后台保留合计不超过目标预算的三分之一，提取文字模式的上一屏同样计入。
+/// get 会把键移到 MRU，因此统一按优先级从低到高触摸，最后触摸的当前底图最晚被淘汰。
 pub(crate) fn protect_cache(a: &mut AppState, target: usize, incoming: Option<(Key, usize)>) {
     let AppState {
         cache, sessions, ..
@@ -1352,18 +1364,25 @@ pub(crate) fn protect_cache(a: &mut AppState, target: usize, incoming: Option<(K
             }
         }
     }
-    let mut parked: Vec<(Instant, TabId, &DocumentSession)> = sessions
+    // 提取文字模式没有可见纸面，但它的上一屏仍属于后台保留项。
+    let mut parked: Vec<(bool, Instant, TabId, &DocumentSession)> = sessions
         .iter()
         .filter_map(|(&id, e)| Some((id, e.pdf()?)))
-        .filter(|(_, s)| !s.source.active && !s.resume.is_empty())
-        .filter_map(|(id, s)| Some((s.parked_at?, id, s)))
+        .filter(|(_, s)| !s.resume.is_empty())
+        .filter_map(|(id, s)| Some((s.visible, s.parked_at?, id, s)))
         .collect();
-    parked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    // 正在屏幕上的保留键（切回但尚未派发）先于任何已停放标签，其次按最近停放，
+    // 最后用标签号打破平局；不能只靠时间戳近似分层。
+    parked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
     let limit = target / 3;
     let mut kept = 0usize;
     let mut seen = HashSet::new();
     let mut chosen = Vec::new();
-    for (_, _, s) in parked {
+    for (_, _, _, s) in parked {
         for &key in &s.resume {
             if kept >= limit {
                 break;
@@ -2251,6 +2270,106 @@ mod tests {
         assert!(
             !app.cache.lru.contains(&old_keys[0]),
             "普通旧缓存让位于工作集与停放页"
+        );
+    }
+    #[test]
+    fn source_mode_keeps_last_paper_screen_and_parks_with_it() {
+        let mut s = test_session();
+        let page = s.current();
+        let base = test_base_key(&s, page, 720);
+        let next = test_base_key(&s, page + 1, 720);
+        s.plan = vec![(base, Priority::VisibleBase), (next, Priority::Prefetch)];
+        s.remember_screen();
+        assert_eq!(s.resume, vec![base]);
+        let recorded = s.parked_at.unwrap();
+        // 进入提取文字：计划清空、纸面不再绘制，但上一屏记录保留，且不会被空计划覆盖。
+        s.clear_demand();
+        s.source.active = true;
+        s.remember_screen();
+        assert_eq!(s.resume, vec![base]);
+        assert!(s.visible);
+        // 提取文字模式下切走标签：记录原样保留，并刷新停放时间。
+        s.park();
+        assert!(!s.visible && s.resume == vec![base]);
+        assert!(s.parked_at.unwrap() >= recorded);
+        // 隐藏后重复 park 或 remember_screen 都不能改写记录。
+        s.plan.push((next, Priority::VisibleBase));
+        s.park();
+        s.remember_screen();
+        assert_eq!(s.resume, vec![base]);
+        // 回到纸面后由新计划接管，记录在派发时清空。
+        s.source.active = false;
+        s.show();
+        assert!(s.visible && s.resume == vec![base]);
+        s.clear_resume();
+        assert!(s.resume.is_empty() && s.parked_at.is_none());
+    }
+    #[test]
+    fn source_mode_session_still_gets_parked_share() {
+        let mut active = test_session();
+        let visible = test_base_key(&active, 0, 360);
+        active.wanted = HashMap::from([(visible, Priority::VisibleBase)]);
+        let mut parked = parked_session(2);
+        let key = test_base_key(&parked, 0, 360);
+        parked.plan = vec![(key, Priority::VisibleBase)];
+        parked.remember_screen();
+        parked.clear_demand();
+        parked.source.active = true;
+        parked.park();
+        let cost = cost_of(&active);
+        let mut app = AppState::new(true);
+        app.cache.lru = LruByteBudget::new(cost * 3);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(parked));
+        for k in [key, visible] {
+            assert!(app.cache.lru.insert(k, unit_image(), cost).is_empty());
+        }
+        // 第一次插入刚好填满预算，第二次才触发淘汰。
+        push_image(&mut app, test_key(3, 0, 360), cost);
+        push_image(&mut app, test_key(3, 1, 360), cost);
+        assert!(
+            app.cache.lru.contains(&key),
+            "提取文字模式的上一屏应占用后台保留份额"
+        );
+        assert!(app.cache.lru.contains(&visible), "当前可见键优先");
+    }
+    #[test]
+    fn shown_resume_outranks_newer_parked_tab() {
+        let now = Instant::now();
+        let mut active = test_session();
+        let visible = test_base_key(&active, 0, 360);
+        active.wanted = HashMap::from([(visible, Priority::VisibleBase)]);
+        let mut shown = parked_session(2);
+        let shown_key = test_base_key(&shown, 0, 360);
+        shown.visible = false;
+        shown.resume = vec![shown_key];
+        shown.parked_at = Some(now);
+        shown.show();
+        // 模拟「已显示但尚未绘制，随后另一标签才停放」：时间戳更旧，仍必须优先。
+        shown.parked_at = Some(now);
+        let mut hidden = parked_session(3);
+        let hidden_key = test_base_key(&hidden, 0, 360);
+        hidden.visible = false;
+        hidden.resume = vec![hidden_key];
+        hidden.parked_at = Some(now + Duration::from_millis(10));
+        let cost = cost_of(&active);
+        let mut app = AppState::new(true);
+        app.cache.lru = LruByteBudget::new(cost * 3);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(shown));
+        app.sessions.insert(3, pdf_entry(hidden));
+        for k in [shown_key, hidden_key, visible] {
+            assert!(app.cache.lru.insert(k, unit_image(), cost).is_empty());
+        }
+        push_image(&mut app, test_key(4, 0, 360), cost);
+        assert!(
+            app.cache.lru.contains(&shown_key),
+            "切回待派发的保留键必须先于更晚停放的标签"
+        );
+        assert!(app.cache.lru.contains(&visible), "当前可见键优先");
+        assert!(
+            !app.cache.lru.contains(&hidden_key),
+            "额度不足时先牺牲已停放标签"
         );
     }
 }

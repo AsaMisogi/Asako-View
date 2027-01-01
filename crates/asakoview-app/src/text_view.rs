@@ -1528,6 +1528,8 @@ impl WorkspaceWindow {
                 s.jump(i);
             } else {
                 let i = s.current();
+                // 纸面即将离开屏幕：先记下上一屏，使随后切走标签仍能复用贴图。
+                s.remember_screen();
                 s.clear_demand();
                 s.source.active = true;
                 s.source.destination = Some(i);
