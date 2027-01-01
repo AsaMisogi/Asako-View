@@ -148,7 +148,6 @@ impl TabEntry {
         self.owner = owner;
         if let Some(s) = self.pdf_mut() {
             s.owner = owner;
-            s.visible = true;
             s.free_anchor = prefs.free_zoom_anchor;
             if s.capabilities().paginated {
                 s.arrange(prefs);

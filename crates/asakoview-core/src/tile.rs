@@ -367,6 +367,10 @@ impl<K: Hash + Eq, V> LruByteBudget<K, V> {
     pub fn peek(&self, key: &K) -> Option<&V> {
         self.entries.peek(key).map(|(_, v)| v)
     }
+    /// 不改变 LRU 热度地读取一项的实际计费字节，供上层核算保留额度。
+    pub fn bytes_of(&self, key: &K) -> Option<usize> {
+        self.entries.peek(key).map(|(bytes, _)| *bytes)
+    }
     /// 按最旧优先临时让出空间（如给另一组在途解码），不改变配置的长期字节预算。
     /// 返回值仍持有资源，调用者释放后才能把对应字节重新分配给其他任务。
     #[must_use = "请释放返回的图集纹理"]
@@ -488,9 +492,12 @@ mod tests {
         assert!(l.insert(0, "A", 5).is_empty());
         assert!(l.insert(1, "B", 4).is_empty());
         assert_eq!(l.get(&0), Some(&"A"));
+        assert_eq!(l.bytes_of(&0), Some(5));
+        assert_eq!(l.bytes_of(&9), None);
         assert_eq!(l.insert(2, "C", 5), ["B"]);
         assert_eq!(l.insert(0, "D", 3), ["A"]);
         assert_eq!(l.used(), 8);
+        assert_eq!(l.bytes_of(&0), Some(3));
         assert_eq!(l.insert(3, "XL", 11), ["XL"]);
         assert_eq!(l.set_budget(4), ["C"]);
         assert_eq!(l.remove(&0), Some("D"));

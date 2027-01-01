@@ -44,6 +44,7 @@ fn smoke_samples(mut paths: Vec<PathBuf>, text: bool) -> anyhow::Result<Vec<Path
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Pdf,
+    Parked,
     Text,
     Image,
     Strip,
@@ -55,6 +56,7 @@ impl Mode {
     pub fn parse(arg: &std::ffi::OsStr) -> Option<Self> {
         Some(match arg.to_str()? {
             "--smoke" => Self::Pdf,
+            "--smoke-parked" => Self::Parked,
             "--smoke-text" => Self::Text,
             "--smoke-image" => Self::Image,
             "--smoke-strip" => Self::Strip,
@@ -167,6 +169,7 @@ placement=["palette"]
             Self::Image => super::image_run(w, cx, done),
             Self::Text => super::text_run(w, cx, done),
             Self::Pdf => super::run(w, cx, done),
+            Self::Parked => super::parked_scenario::run(w, cx, done),
         }
     }
 }

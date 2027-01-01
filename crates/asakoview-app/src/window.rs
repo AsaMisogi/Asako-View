@@ -1259,12 +1259,16 @@ fn build_view(
                         if let Some(p) = e.picture_mut() {
                             p.set_window_hidden(hidden);
                         } else if let Some(s) = e.pdf_mut() {
-                            s.visible = !hidden
+                            let visible = !hidden
                                 && (this.nav.reading() == Some(*id)
                                     || this.split.as_ref().is_some_and(|split| {
                                         split.visible_ids().any(|t| t == *id)
                                     }));
-                            if !s.visible {
+                            if visible {
+                                s.show();
+                            } else if s.visible {
+                                s.park();
+                            } else {
                                 s.clear_demand();
                             }
                         }
@@ -1358,6 +1362,9 @@ fn build_view(
             let a = state(cx);
             let e = a.sessions.get_mut(&id).unwrap();
             e.transfer_to(owner, &a.config.ordinary);
+            if let Some(s) = e.pdf_mut() {
+                s.show();
+            }
             w.set_window_title(&e.window_title());
         }
         let weak = cx.weak_entity();
@@ -2314,7 +2321,7 @@ impl WorkspaceWindow {
         let a = state(cx);
         a.ensure_zoom(id);
         if let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
-            s.visible = true;
+            s.show();
             if s.dimensions.0 == 0. && s.pending_open.is_none() {
                 let restore = !a.notes.edits.contains_key(&s.meta.id)
                     && a.config
@@ -2496,8 +2503,7 @@ impl WorkspaceWindow {
             {
                 let book = edit(cx, id);
                 book.freeze();
-                book.clear_demand();
-                book.visible = false;
+                book.park();
                 // 晚到的搜索结果原本会自动跳转，不能在书桌背后悄悄换页。
                 if book.search.pending {
                     book.reset_search();

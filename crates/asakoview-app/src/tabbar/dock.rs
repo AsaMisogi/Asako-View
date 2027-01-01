@@ -430,8 +430,7 @@ impl WorkspaceWindow {
                 if *id != focus
                     && let Some(pdf) = entry.pdf_mut()
                 {
-                    pdf.visible = false;
-                    pdf.clear_demand();
+                    pdf.park();
                 }
             }
             for &id in &ids {
@@ -449,6 +448,8 @@ impl WorkspaceWindow {
             } else {
                 target.activate(focus, other, cx);
             }
+            state(cx).cache.dirty = true;
+            dispatch(cx);
             other.focus(&target.focus, cx);
             if !app(cx).isolated() {
                 other.activate_window();

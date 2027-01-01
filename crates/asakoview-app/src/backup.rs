@@ -306,7 +306,9 @@ impl WorkspaceWindow {
                         .cache
                         .lru
                         .remove_where(|k| rebound.contains(&k.0.document));
-                    removed.extend(a.cache.lru.set_budget(a.config.cache_limit_mb << 20));
+                    let target = a.config.cache_limit_mb << 20;
+                    protect_cache(a, target, None);
+                    removed.extend(a.cache.lru.set_budget(target));
                     release(removed, None, cx);
                     picture::trim_parked(app(cx).config.cache_limit_mb, cx);
                     state(cx).mods.catalog = Default::default();
