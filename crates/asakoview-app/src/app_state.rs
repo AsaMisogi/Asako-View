@@ -106,9 +106,14 @@ impl TextureCache {
         }
     }
     pub fn resize(mb: usize, w: &mut Window, cx: &mut App) {
-        state(cx).cache.dirty = true;
         picture::trim_parked(mb, cx);
-        let removed = state(cx).cache.lru.set_budget(mb << 20);
+        let target = mb << 20;
+        let removed = {
+            let a = state(cx);
+            a.cache.dirty = true;
+            protect_cache(a, target, None);
+            a.cache.lru.set_budget(target)
+        };
         release(removed, Some(w), cx);
     }
 }
@@ -260,6 +265,9 @@ pub struct DocumentSession {
     failures: HashMap<Key, Retry>,
     pub owner: gpui::EntityId,
     pub visible: bool,
+    /// 离开屏幕时保留上一帧可见页的底图与高清块；切回先复用这些贴图，缺口再补渲染。
+    resume: Vec<Key>,
+    parked_at: Option<Instant>,
     pub find: Option<Box<find::Pane>>,
     pub search: Search,
     // 与查询结构分开：Esc 清空结果后，再搜同一个词也不能复用代次。
@@ -304,6 +312,7 @@ impl DocumentSession {
     pub fn invalidate_content(&mut self) {
         self.content_gen.advance();
         self.links = Default::default();
+        self.clear_resume();
         // 编辑写回可能复用原 DocumentId；不能把旧字框再交给新版目录识别。
         if self.selection.range.is_empty() {
             self.selection.text = None;
@@ -314,6 +323,37 @@ impl DocumentSession {
         self.wanted.clear();
         #[cfg(feature = "smoke")]
         self.painted.clear();
+    }
+    /// 离开屏幕时记住上一帧真正可见的底图与高清块，不再为隐藏标签请求新页。
+    /// 已经隐藏的会话再次 park 时保留原记录，不能让跨窗转移时的临时状态覆盖它。
+    pub(crate) fn park(&mut self) {
+        if self.visible && !self.source.active {
+            let mut seen = HashSet::new();
+            let keys: Vec<Key> = self
+                .plan
+                .iter()
+                .filter(|(_, p)| matches!(p, Priority::VisibleBase | Priority::VisibleTile))
+                .map(|(key, _)| *key)
+                .filter(|key| seen.insert(*key))
+                .collect();
+            if !keys.is_empty() {
+                self.resume = keys;
+                self.parked_at = Some(Instant::now());
+            }
+        }
+        self.visible = false;
+        self.clear_demand();
+    }
+    /// 回到屏幕先保留旧贴图，等新一帧需求进入派发后再清空，避免切回或还原的首帧前被淘汰。
+    pub(crate) fn show(&mut self) {
+        self.visible = true;
+        if !self.resume.is_empty() {
+            self.parked_at = Some(Instant::now());
+        }
+    }
+    fn clear_resume(&mut self) {
+        self.resume.clear();
+        self.parked_at = None;
     }
     /// 只撤回离开并集且尚未开工的键。已开工的离屏工作保留到完成，
     /// 此时若反向滚回，同一张工单仍在 issued 中，不会发第二次。
@@ -363,6 +403,8 @@ impl DocumentSession {
             issued: Default::default(),
             owner,
             visible: true,
+            resume: Vec::new(),
+            parked_at: None,
             find: None,
             search: Default::default(),
             search_generation: 0,
@@ -1044,7 +1086,8 @@ impl AppState {
         }
         true
     }
-    /// 标签切走只撤销请求，已有页面由全局 LRU 按预算回收；最后一个引用关闭再主动清理。
+    /// 标签切走只撤销请求，保留最近一屏贴图，其余页面由全局 LRU 按预算回收；
+    /// 最后一个引用关闭再主动清理。
     /// 拆窗不经过此处，保留在途请求及其代次。
     pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
         if app(cx)
@@ -1086,8 +1129,12 @@ impl AppState {
         }
         a.cache.dirty = true;
         let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
-        s.visible = false;
-        s.clear_demand();
+        if close {
+            s.visible = false;
+            s.clear_demand();
+        } else {
+            s.park();
+        }
         s.links = Default::default();
         if s.search.pending {
             s.reset_search();
@@ -1224,6 +1271,10 @@ pub fn dispatch(cx: &mut App) {
                 }
             }
         }
+        // 新一帧计划已进入派发，切回前保留的旧贴图到此才交出保护权。
+        if s.visible && !s.plan.is_empty() {
+            s.clear_resume();
+        }
         // 原发起栏滚走时，另一栏仍在等同一键，不撤回在途任务。
         s.reconcile(wanted, &admitted);
         issued.extend(s.issued.iter().map(|(&k, t)| (k, t.clone())));
@@ -1252,45 +1303,133 @@ pub fn dispatch(cx: &mut App) {
     }
 }
 
-/// 仅在确实要淘汰时刷新工作集热度。未交接的旧底图排在普通预取之前。
-fn protect_visible(a: &mut AppState, incoming: Key, bytes: usize) {
-    let cache = &mut a.cache.lru;
-    if cache.used() + bytes <= cache.budget() {
+/// 仅在确实要淘汰时刷新工作集热度。优先层级固定为：当前可见底图与高清块 >
+/// 切回但尚未建立新计划的保留键 > 最近停放的后台标签上一屏 > 其它旧缓存。
+/// 后台保留合计不超过目标预算的三分之一。get 会把键移到 MRU，因此统一按优先级
+/// 从低到高触摸，最后触摸的当前底图最晚被淘汰。
+pub(crate) fn protect_cache(a: &mut AppState, target: usize, incoming: Option<(Key, usize)>) {
+    let AppState {
+        cache, sessions, ..
+    } = a;
+    let cache = &mut cache.lru;
+    let incoming_key = incoming.map(|(key, _)| key);
+    let bytes = incoming.map_or(0, |(_, bytes)| bytes);
+    if cache.used() + bytes <= target {
         return;
     }
-    for s in a
-        .sessions
-        .values()
-        .filter_map(TabEntry::pdf)
-        .filter(|s| s.visible && !s.source.active)
-    {
-        for (&key, &p) in &s.wanted {
-            if key != incoming
-                && p == Priority::VisibleBase
-                && cache.get(&key).is_none()
-                && let Some(old) = relay_base(
-                    |k| cache.contains(k),
-                    key,
-                    s.layout.size(key.0.page),
-                    &s.raster_target,
-                )
+    let mut visible: Vec<(TabId, &DocumentSession)> = sessions
+        .iter()
+        .filter_map(|(&id, e)| Some((id, e.pdf()?)))
+        .filter(|(_, s)| s.visible && !s.source.active)
+        .collect();
+    visible.sort_unstable_by_key(|(id, _)| *id);
+    let mut visible_keys = HashSet::new();
+    let mut tiles = Vec::new();
+    let mut bases = Vec::new();
+    for &(_, s) in &visible {
+        for &(key, p) in &s.plan {
+            if !matches!(p, Priority::VisibleBase | Priority::VisibleTile)
+                || !visible_keys.insert(key)
             {
-                cache.get(&old);
+                continue;
+            }
+            if p == Priority::VisibleTile {
+                tiles.push(key);
+            } else {
+                bases.push(key);
+            }
+        }
+        for (&key, &p) in &s.wanted {
+            if !matches!(p, Priority::VisibleBase | Priority::VisibleTile)
+                || !visible_keys.insert(key)
+            {
+                continue;
+            }
+            if p == Priority::VisibleTile {
+                tiles.push(key);
+            } else {
+                bases.push(key);
             }
         }
     }
-    for s in a
-        .sessions
-        .values()
-        .filter_map(TabEntry::pdf)
-        .filter(|s| s.visible && !s.source.active)
-    {
-        for (key, p) in &s.wanted {
-            if matches!(p, Priority::VisibleTile | Priority::VisibleBase) {
-                cache.get(key);
+    let mut parked: Vec<(Instant, TabId, &DocumentSession)> = sessions
+        .iter()
+        .filter_map(|(&id, e)| Some((id, e.pdf()?)))
+        .filter(|(_, s)| !s.source.active && !s.resume.is_empty())
+        .filter_map(|(id, s)| Some((s.parked_at?, id, s)))
+        .collect();
+    parked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let limit = target / 3;
+    let mut kept = 0usize;
+    let mut seen = HashSet::new();
+    let mut chosen = Vec::new();
+    for (_, _, s) in parked {
+        for &key in &s.resume {
+            if kept >= limit {
+                break;
+            }
+            if Some(key) == incoming_key || visible_keys.contains(&key) || !seen.insert(key) {
+                continue;
+            }
+            let Some(cost) = cache.bytes_of(&key) else {
+                seen.remove(&key);
+                continue;
+            };
+            if kept + cost > limit {
+                seen.remove(&key);
+                continue;
+            }
+            kept += cost;
+            chosen.push(key);
+        }
+    }
+    for key in chosen.into_iter().rev() {
+        cache.get(&key);
+    }
+    let mut relayed = HashSet::new();
+    let mut missing_bases = Vec::new();
+    for &(_, s) in &visible {
+        let mut note = |key: Key| {
+            if Some(key) != incoming_key && !cache.contains(&key) && relayed.insert(key) {
+                missing_bases.push((key, s));
+            }
+        };
+        for &(key, p) in &s.plan {
+            if p == Priority::VisibleBase {
+                note(key);
+            }
+        }
+        for (&key, &p) in &s.wanted {
+            if p == Priority::VisibleBase {
+                note(key);
             }
         }
     }
+    for (key, s) in missing_bases {
+        if let Some(old) = relay_base(
+            |k| cache.contains(k),
+            key,
+            s.layout.size(key.0.page),
+            &s.raster_target,
+        ) {
+            cache.get(&old);
+        }
+    }
+    for &key in tiles.iter().rev() {
+        if Some(key) != incoming_key {
+            cache.get(&key);
+        }
+    }
+    for &key in bases.iter().rev() {
+        if Some(key) != incoming_key {
+            cache.get(&key);
+        }
+    }
+}
+
+fn protect_visible(a: &mut AppState, incoming: Key, bytes: usize) {
+    let target = a.cache.lru.budget();
+    protect_cache(a, target, Some((incoming, bytes)));
 }
 
 /// 三次退避后停止自动重试；离开需求区、明确重新导航或内容变化可恢复。
@@ -1661,6 +1800,458 @@ mod tests {
         s.advance();
         assert!(!s.failures.contains_key(&key));
         assert!(s.plan.is_empty(), "同页重试不能沿用已失败的绘制计划");
+    }
+    fn pdf_entry(session: DocumentSession) -> TabEntry {
+        TabEntry {
+            owner: 1u64.into(),
+            tree: None,
+            content: TabContent::Pdf(session),
+        }
+    }
+    fn test_base_key(session: &DocumentSession, page: usize, long_edge: u32) -> Key {
+        Key(
+            RasterKey {
+                document: session.meta.id,
+                page,
+                rotation: session.layout.rotation(page),
+                layer: Layer::Base { long_edge },
+            },
+            PaperKey::Original,
+        )
+    }
+    fn test_key(document: u64, page: usize, long_edge: u32) -> Key {
+        Key(
+            RasterKey {
+                document: DocumentId(document),
+                page,
+                rotation: Rotation::R0,
+                layer: Layer::Base { long_edge },
+            },
+            PaperKey::Original,
+        )
+    }
+    fn unit_image() -> Image {
+        convert(
+            Raster {
+                width: 1,
+                height: 1,
+                bgra: vec![0, 0, 0, 0],
+            },
+            PaperKey::Original,
+        )
+        .unwrap()
+    }
+    fn push_image(app: &mut AppState, key: Key, cost: usize) {
+        protect_visible(app, key, cost);
+        let removed = app.cache.lru.insert(key, unit_image(), cost);
+        assert!(removed.len() <= 1);
+    }
+    #[test]
+    fn parking_keeps_only_visible_textures_and_clears_on_show() {
+        let mut s = test_session();
+        let page = s.current();
+        let base = test_base_key(&s, page, 720);
+        let tile = Key(
+            RasterKey {
+                layer: Layer::Detail(Tile {
+                    level: Level::for_scale(4.),
+                    col: 0,
+                    row: 0,
+                }),
+                ..base.0
+            },
+            PaperKey::Original,
+        );
+        let next = test_base_key(&s, page + 1, 720);
+        s.plan = vec![
+            (base, Priority::VisibleBase),
+            (tile, Priority::VisibleTile),
+            (base, Priority::VisibleTile),
+            (next, Priority::Prefetch),
+        ];
+        s.park();
+        assert!(!s.visible && s.plan.is_empty());
+        assert_eq!(s.resume, vec![base, tile]);
+        assert!(s.parked_at.is_some());
+        // 已隐藏时重复 park 保留原记录，跨窗转移的临时空 plan 不能覆盖它。
+        s.plan.push((next, Priority::Prefetch));
+        s.park();
+        assert_eq!(s.resume, vec![base, tile]);
+        s.show();
+        assert!(s.visible && s.resume == vec![base, tile] && s.parked_at.is_some());
+        // 新一帧计划进入派发后，旧保留键才交出保护权。
+        s.clear_resume();
+        assert!(s.resume.is_empty() && s.parked_at.is_none());
+        s.plan.push((base, Priority::VisibleBase));
+        s.park();
+        s.invalidate_content();
+        assert!(s.resume.is_empty() && s.parked_at.is_none());
+    }
+    #[test]
+    fn parked_pdf_survives_other_pdf_churn_without_evicting_visible_pages() {
+        let mut active = test_session();
+        let mut parked = test_session();
+        parked.meta = Arc::new(DocumentMetadata {
+            id: DocumentId(2),
+            ..(*parked.meta).clone()
+        });
+        let parked_keys = [
+            test_base_key(&parked, 0, 360),
+            test_base_key(&parked, 1, 360),
+        ];
+        let region = Layer::Base { long_edge: 360 }
+            .region(parked.layout.size(0))
+            .unwrap();
+        let cost = region.width as usize * region.height as usize * 4;
+        parked.plan = parked_keys
+            .iter()
+            .map(|&key| (key, Priority::VisibleBase))
+            .collect();
+        parked.park();
+        let visible = test_base_key(&active, 0, 360);
+        active.wanted = HashMap::from([(visible, Priority::VisibleBase)]);
+        let mut app = AppState::new(true);
+        app.cache.lru = LruByteBudget::new(cost * 12);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(parked));
+        for key in parked_keys.into_iter().chain([visible]) {
+            assert!(app.cache.lru.insert(key, unit_image(), cost).is_empty());
+        }
+        let mut incoming = Vec::new();
+        for page in 0..12 {
+            let key = test_key(3, page, 360);
+            protect_visible(&mut app, key, cost);
+            let removed = app.cache.lru.insert(key, unit_image(), cost);
+            assert!(removed.len() <= 1);
+            incoming.push(key);
+        }
+        assert_eq!(app.cache.lru.used(), cost * 12);
+        assert!(
+            app.cache.lru.contains(&parked_keys[0]) && app.cache.lru.contains(&parked_keys[1]),
+            "活跃 PDF 持续渲染挤掉了后台标签上一屏纹理"
+        );
+        assert!(
+            app.cache.lru.contains(&visible),
+            "当前可见底图必须先于后台保留项生存"
+        );
+        assert!(
+            !app.cache.lru.contains(&incoming[0]),
+            "普通旧页仍应按 LRU 淘汰"
+        );
+    }
+    #[test]
+    fn parked_share_is_bounded_and_yields_to_visible_working_set() {
+        let mut active = test_session();
+        let mut parked = test_session();
+        parked.meta = Arc::new(DocumentMetadata {
+            id: DocumentId(2),
+            ..(*parked.meta).clone()
+        });
+        let parked_keys = [
+            test_base_key(&parked, 0, 360),
+            test_base_key(&parked, 1, 360),
+        ];
+        let region = Layer::Base { long_edge: 360 }
+            .region(parked.layout.size(0))
+            .unwrap();
+        let cost = region.width as usize * region.height as usize * 4;
+        parked.plan = parked_keys
+            .iter()
+            .map(|&key| (key, Priority::VisibleBase))
+            .collect();
+        parked.park();
+        let visible = test_base_key(&active, 0, 360);
+        active.wanted = HashMap::from([(visible, Priority::VisibleBase)]);
+        let mut app = AppState::new(true);
+        // 四份贴图的预算，后台保留额度为三分之一：只够最近停放标签的一键（一份贴图）。
+        app.cache.lru = LruByteBudget::new(cost * 4);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(parked));
+        for key in parked_keys.into_iter().chain([visible]) {
+            assert!(app.cache.lru.insert(key, unit_image(), cost).is_empty());
+        }
+        for page in 0..4 {
+            let key = test_key(3, page, 360);
+            protect_visible(&mut app, key, cost);
+            let removed = app.cache.lru.insert(key, unit_image(), cost);
+            assert!(removed.len() <= 1);
+        }
+        assert!(
+            app.cache.lru.contains(&parked_keys[0]),
+            "最近停放标签的底图应保留"
+        );
+        assert!(
+            !app.cache.lru.contains(&parked_keys[1]),
+            "后台保留总量必须受限"
+        );
+        assert!(app.cache.lru.contains(&visible), "当前可见底图优先");
+        // 当前可见工作集占满三份预算时，再插入第四份不能牺牲当前可见键。
+        app.cache.lru = LruByteBudget::new(cost * 3);
+        let active = match app.sessions.get_mut(&1).unwrap().content {
+            TabContent::Pdf(ref mut s) => s,
+            _ => unreachable!(),
+        };
+        let second = test_base_key(active, 1, 360);
+        active.wanted.insert(second, Priority::VisibleBase);
+        let parked_key = parked_keys[0];
+        assert!(
+            app.cache
+                .lru
+                .insert(parked_key, unit_image(), cost)
+                .is_empty()
+        );
+        assert!(app.cache.lru.insert(visible, unit_image(), cost).is_empty());
+        assert!(app.cache.lru.insert(second, unit_image(), cost).is_empty());
+        for page in 0..3 {
+            let key = test_key(4, page, 360);
+            protect_visible(&mut app, key, cost);
+            let removed = app.cache.lru.insert(key, unit_image(), cost);
+            assert!(removed.len() <= 1);
+        }
+        assert!(app.cache.lru.contains(&visible) && app.cache.lru.contains(&second));
+        assert!(
+            !app.cache.lru.contains(&parked_key),
+            "空间不足时先牺牲后台保留项"
+        );
+    }
+    fn parked_session(id: u64) -> DocumentSession {
+        let mut s = test_session();
+        s.meta = Arc::new(DocumentMetadata {
+            id: DocumentId(id),
+            ..(*s.meta).clone()
+        });
+        s
+    }
+    fn cost_of(session: &DocumentSession) -> usize {
+        let region = Layer::Base { long_edge: 360 }
+            .region(session.layout.size(0))
+            .unwrap();
+        region.width as usize * region.height as usize * 4
+    }
+    #[test]
+    fn newer_parked_tab_outlives_older_when_visible_set_presses_budget() {
+        let now = Instant::now();
+        let mut older = parked_session(2);
+        let older_key = test_base_key(&older, 0, 360);
+        older.visible = false;
+        older.resume = vec![older_key];
+        older.parked_at = Some(now);
+        let mut newer = parked_session(3);
+        let newer_key = test_base_key(&newer, 0, 360);
+        newer.visible = false;
+        newer.resume = vec![newer_key];
+        newer.parked_at = Some(now + Duration::from_millis(10));
+        let mut active = test_session();
+        let visible_keys: Vec<Key> = (0..4)
+            .map(|page| test_base_key(&active, page, 360))
+            .collect();
+        active.wanted = visible_keys
+            .iter()
+            .map(|&key| (key, Priority::VisibleBase))
+            .collect();
+        let cost = cost_of(&active);
+        let mut app = AppState::new(true);
+        app.cache.lru = LruByteBudget::new(cost * 6);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(older));
+        app.sessions.insert(3, pdf_entry(newer));
+        for key in [older_key, newer_key]
+            .into_iter()
+            .chain(visible_keys.iter().copied())
+        {
+            assert!(app.cache.lru.insert(key, unit_image(), cost).is_empty());
+        }
+        push_image(&mut app, test_key(4, 0, 360), cost);
+        assert!(
+            app.cache.lru.contains(&newer_key),
+            "最近停放的后台标签应优先保留"
+        );
+        assert!(
+            !app.cache.lru.contains(&older_key),
+            "空间不足时先淘汰更旧的后台保留项"
+        );
+        for key in &visible_keys {
+            assert!(app.cache.lru.contains(key), "当前可见底图必须保留");
+        }
+    }
+    #[test]
+    fn earlier_parked_keys_survive_before_later_tiles() {
+        let mut parked = parked_session(2);
+        let keys = [
+            test_base_key(&parked, 0, 360),
+            test_base_key(&parked, 1, 360),
+        ];
+        parked.visible = false;
+        parked.resume = keys.to_vec();
+        parked.parked_at = Some(Instant::now());
+        let mut active = test_session();
+        let visible_keys: Vec<Key> = (0..4)
+            .map(|page| test_base_key(&active, page, 360))
+            .collect();
+        active.wanted = visible_keys
+            .iter()
+            .map(|&key| (key, Priority::VisibleBase))
+            .collect();
+        let cost = cost_of(&active);
+        let mut app = AppState::new(true);
+        app.cache.lru = LruByteBudget::new(cost * 6);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(parked));
+        for key in keys.into_iter().chain(visible_keys.iter().copied()) {
+            assert!(app.cache.lru.insert(key, unit_image(), cost).is_empty());
+        }
+        push_image(&mut app, test_key(4, 0, 360), cost);
+        assert!(
+            app.cache.lru.contains(&keys[0]),
+            "同一标签靠前的底图应最后淘汰"
+        );
+        assert!(
+            !app.cache.lru.contains(&keys[1]),
+            "空间不足时先牺牲后面的保留键"
+        );
+        for key in &visible_keys {
+            assert!(app.cache.lru.contains(key));
+        }
+    }
+    #[test]
+    fn shown_tab_keeps_resume_protected_until_first_dispatch() {
+        let mut target = parked_session(2);
+        let target_key = test_base_key(&target, 0, 360);
+        target.plan = vec![(target_key, Priority::VisibleBase)];
+        target.visible = true;
+        target.park();
+        target.show();
+        assert!(target.visible && target.resume == vec![target_key]);
+        let target_at = target.parked_at.unwrap();
+        let mut hidden = parked_session(3);
+        let hidden_key = test_base_key(&hidden, 0, 360);
+        hidden.visible = false;
+        hidden.resume = vec![hidden_key];
+        hidden.parked_at = Some(target_at - Duration::from_millis(5));
+        let mut active = test_session();
+        let visible_key = test_base_key(&active, 0, 360);
+        active.wanted = HashMap::from([(visible_key, Priority::VisibleBase)]);
+        let cost = cost_of(&active);
+        let mut app = AppState::new(true);
+        app.cache.lru = LruByteBudget::new(cost * 3);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(target));
+        app.sessions.insert(3, pdf_entry(hidden));
+        for key in [target_key, hidden_key, visible_key] {
+            assert!(app.cache.lru.insert(key, unit_image(), cost).is_empty());
+        }
+        push_image(&mut app, test_key(4, 0, 360), cost);
+        assert!(
+            app.cache.lru.contains(&target_key),
+            "切回标签在首帧派发前仍应受保护"
+        );
+        assert!(app.cache.lru.contains(&visible_key));
+        assert!(
+            !app.cache.lru.contains(&hidden_key),
+            "优先牺牲更旧的后台保留项"
+        );
+        target = match app.sessions.remove(&2).unwrap().content {
+            TabContent::Pdf(session) => session,
+            _ => unreachable!(),
+        };
+        target.clear_resume();
+        assert!(target.resume.is_empty() && target.parked_at.is_none());
+    }
+    #[test]
+    fn shared_visible_key_does_not_consume_parked_share() {
+        let now = Instant::now();
+        let mut active = test_session();
+        let visible_keys: Vec<Key> = (0..4)
+            .map(|page| test_base_key(&active, page, 360))
+            .collect();
+        let shared = visible_keys[0];
+        active.wanted = visible_keys
+            .iter()
+            .map(|&key| (key, Priority::VisibleBase))
+            .collect();
+        let mut newer = parked_session(2);
+        let a_key = test_base_key(&newer, 0, 360);
+        newer.visible = false;
+        newer.resume = vec![shared, a_key];
+        newer.parked_at = Some(now + Duration::from_millis(10));
+        let mut older = parked_session(3);
+        let b_key = test_base_key(&older, 0, 360);
+        older.visible = false;
+        older.resume = vec![a_key, b_key];
+        older.parked_at = Some(now);
+        let cost = cost_of(&active);
+        let old_a = test_key(4, 0, 360);
+        let old_b = test_key(4, 1, 360);
+        let mut app = AppState::new(true);
+        app.cache.lru = LruByteBudget::new(cost * 8);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(newer));
+        app.sessions.insert(3, pdf_entry(older));
+        for key in [shared, a_key, b_key]
+            .into_iter()
+            .chain(visible_keys.iter().copied().skip(1))
+            .chain([old_a, old_b])
+        {
+            assert!(app.cache.lru.insert(key, unit_image(), cost).is_empty());
+        }
+        push_image(&mut app, test_key(5, 0, 360), cost);
+        assert!(
+            app.cache.lru.contains(&a_key) && app.cache.lru.contains(&b_key),
+            "共享可见键不得占用后台保留额度"
+        );
+        assert!(app.cache.lru.contains(&shared), "当前可见键保留");
+        assert!(!app.cache.lru.contains(&old_a), "普通旧页先被淘汰");
+    }
+    #[test]
+    fn budget_shrink_keeps_parked_and_visible_before_old_cache() {
+        let now = Instant::now();
+        let mut active = test_session();
+        let visible_key = test_base_key(&active, 0, 360);
+        active.wanted = HashMap::from([(visible_key, Priority::VisibleBase)]);
+        let mut newest = parked_session(2);
+        let newest_key = test_base_key(&newest, 0, 360);
+        newest.visible = false;
+        newest.resume = vec![newest_key];
+        newest.parked_at = Some(now + Duration::from_millis(10));
+        let mut older = parked_session(3);
+        let older_key = test_base_key(&older, 0, 360);
+        older.visible = false;
+        older.resume = vec![older_key];
+        older.parked_at = Some(now);
+        let cost = cost_of(&active);
+        let old_keys: Vec<Key> = (0..7).map(|page| test_key(4, page, 360)).collect();
+        let mut app = AppState::new(true);
+        app.cache.lru = LruByteBudget::new(cost * 10);
+        app.sessions.insert(1, pdf_entry(active));
+        app.sessions.insert(2, pdf_entry(newest));
+        app.sessions.insert(3, pdf_entry(older));
+        for key in [newest_key, older_key, visible_key]
+            .into_iter()
+            .chain(old_keys.iter().copied())
+        {
+            assert!(app.cache.lru.insert(key, unit_image(), cost).is_empty());
+        }
+        // 最近刚显示过的普通旧页比停放键更新；缩小预算时仍应先保住工作集与最近停放页。
+        for key in &old_keys {
+            assert!(app.cache.lru.get(key).is_some());
+        }
+        let target = cost * 5;
+        protect_cache(&mut app, target, None);
+        let removed = app.cache.lru.set_budget(target);
+        assert!(!removed.is_empty());
+        assert!(app.cache.lru.contains(&visible_key), "可见键在缩容时保留");
+        assert!(
+            app.cache.lru.contains(&newest_key),
+            "最近停放键在缩容时保留"
+        );
+        assert!(
+            !app.cache.lru.contains(&older_key),
+            "更旧的后台保留项先淘汰"
+        );
+        assert!(
+            !app.cache.lru.contains(&old_keys[0]),
+            "普通旧缓存让位于工作集与停放页"
+        );
     }
 }
 
